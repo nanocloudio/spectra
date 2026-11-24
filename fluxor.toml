@@ -14,6 +14,12 @@ fluxor = "0.0.1"
 # Protocol modules (http, ws_stream, rtp, websocket) come from wave.
 wave   = "0.0.1"
 
+# `fluxor run` of a wasm graph synthesises a browser host that includes
+# `@file_server` (examples/*/wasm*.yaml, tests/host/video_player_wasm.pw.py);
+# wave's static file stack serves the page, its shims and the bundle.
+[uses.stacks]
+file_server = "wave_files"
+
 [required]
 fluxor = { abi = 1 }
 

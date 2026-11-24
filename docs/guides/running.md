@@ -85,11 +85,13 @@ pair. Log lines similar to these mean the graph is live and the decode
 happened:
 
 ```text
-[... INFO fluxor_linux] [linux_display] mode=file 320x240 scale=1 (153600 bytes/frame) header=false path='./target/spectra_demo/frame_%04d.ppm'
-[... INFO fluxor_linux] [inst] 3 of 3 modules loaded
-[... INFO fluxor::kernel::module::syscalls] [dec] image
-[... INFO fluxor::kernel::module::syscalls] [dec] bmp
-[... INFO fluxor::kernel::module::syscalls] [img] decoded 320x240 -> 320x240
+[... INFO  fluxor::platform::linux::host_lane] [inst] module 0 = host provider runtime=fluxor-provider-window ports=6 ...
+[... INFO  fluxor::kernel::module::loader] [inst] loaded host_asset_source
+[... INFO  fluxor::kernel::module::loader] [inst] loaded codec
+[... INFO  fluxor::platform::linux::entry] [inst] 3 modules
+[... INFO  fluxor::kernel::module::syscalls] [dec] image
+[... INFO  fluxor::kernel::module::syscalls] [dec] bmp
+[... INFO  fluxor::kernel::module::syscalls] [img] decoded 320x240 -> 320x240
 ```
 
 ## Smoke check
@@ -107,7 +109,8 @@ head -2 target/spectra_demo/frame_0000.ppm
 
 The frame came from the running graph: the bytes entered through
 `host_asset_source`, the codec detected BMP and decoded it to RGB565,
-and `linux_display` expanded the pixels into the PPM.
+and `linux_display`, served by the `fluxor-provider-window` host process,
+expanded the pixels into the PPM.
 
 Any BMP, GIF, PNG, or JPEG file works in `path:`; the codec sniffs the
 format from the first bytes. The `width`/`height` parameters on the
