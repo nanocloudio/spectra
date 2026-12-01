@@ -1,0 +1,43 @@
+# A still-image encoder: VideoRaster regions in, one image file out.
+#
+# The `still_encoder` of rfc_encode §4.3: `encode_image` with its format and
+# surface size. `pixels` takes regions (damage or bands); `file` is the
+# image. Every other `encode_image` parameter keeps its default; a graph
+# needing them declares `encode_image` itself.
+stack: still_encoder
+version: 0.1.0
+description: PNG, APNG, BMP, QOI, Y4M, GIF or JPEG from VideoRaster (Spectra's `encode_image`).
+
+params:
+  container:
+    type: string
+    default: png
+    description: "`png`, `apng`, `bmp`, `qoi`, `y4m`, `gif` or `jpeg`."
+  max_width:
+    type: integer
+    default: 1920
+    min: 1
+    max: 16384
+  max_height:
+    type: integer
+    default: 1080
+    min: 1
+    max: 16384
+  quality:
+    type: integer
+    default: 75
+    min: 1
+    max: 100
+    description: JPEG quality; ignored by the other formats.
+
+exports:
+  pixels: enc.pixels
+  file: enc.file
+
+modules:
+  - name: enc
+    type: encode_image
+    container: ${param:container}
+    max_width: ${param:max_width}
+    max_height: ${param:max_height}
+    quality: ${param:quality}

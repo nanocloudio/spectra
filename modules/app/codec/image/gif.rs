@@ -115,6 +115,11 @@ pub unsafe fn gif_decode(s: &mut ImageState) -> bool {
     // Pending GCE state (applies to the next image descriptor).
     let mut gce_transparent: i16 = -1;
     let mut gce_disposal: u8 = 0;
+    // The drawn frame's disposal and clipped rectangle, applied only when
+    // another frame follows [GIF89a §23 "Disposal Method": what happens to
+    // the graphic *after* it has been displayed]. The last frame is shown
+    // as drawn.
+    let mut disposal: Option<(u8, Rect)> = None;
 
     // Frame loop: walk blocks until trailer (0x3B).
     'frames: loop {
@@ -180,30 +185,33 @@ pub unsafe fn gif_decode(s: &mut ImageState) -> bool {
                 }
             }
             0x2C => {
+                // The previous frame's disposal, now that another frame
+                // follows it.
+                if let Some((d, r)) = disposal.take() {
+                    dispose(canvas, prev, logical_w, d, r, bg_color);
+                }
                 // Image Descriptor. Save canvas if disposal=3
                 // applies AFTER this frame.
                 if gce_disposal == 3 {
                     prev.copy_from_slice(canvas);
                 }
-                let ok = decode_one_frame(
+                let drawn = decode_one_frame(
                     s,
                     buf,
                     &mut cursor,
                     canvas,
-                    prev,
                     logical_w,
                     logical_h,
                     &global_palette,
                     gct_present,
                     gce_transparent,
-                    gce_disposal,
-                    bg_color,
                 );
-                if !ok {
+                let Some(rect) = drawn else {
                     ((*s.syscalls).heap_free)(canvas_ptr);
                     ((*s.syscalls).heap_free)(prev_ptr);
                     return false;
-                }
+                };
+                disposal = Some((gce_disposal, rect));
                 gce_transparent = -1;
                 gce_disposal = 0;
             }
@@ -263,24 +271,55 @@ pub unsafe fn gif_decode(s: &mut ImageState) -> bool {
 
 // ── Per-frame decode + composite onto canvas ────────────────────────────
 
+/// A drawn frame's rectangle on the canvas, clipped to the logical screen:
+/// left, top, width, height.
+type Rect = (usize, usize, usize, usize);
+
+/// Apply a drawn frame's disposal before the next frame is composited.
+fn dispose(
+    canvas: &mut [u8],
+    prev: &[u8],
+    logical_w: usize,
+    disposal: u8,
+    (left, top, w, h): Rect,
+    bg_color: (u8, u8, u8),
+) {
+    match disposal {
+        2 => {
+            // Restore-to-background within the frame's bounding box.
+            for ry in 0..h {
+                let dst_row = (top + ry) * logical_w + left;
+                for rx in 0..w {
+                    let p = (dst_row + rx) * 3;
+                    canvas[p] = bg_color.0;
+                    canvas[p + 1] = bg_color.1;
+                    canvas[p + 2] = bg_color.2;
+                }
+            }
+        }
+        3 => {
+            // Restore-to-previous: replace canvas with `prev`.
+            canvas.copy_from_slice(prev);
+        }
+        _ => {} // 0/1: leave as is
+    }
+}
+
 unsafe fn decode_one_frame(
     s: &mut ImageState,
     buf: &[u8],
     cursor: &mut usize,
     canvas: &mut [u8],
-    prev: &mut [u8],
     logical_w: usize,
     logical_h: usize,
     global_palette: &[(u8, u8, u8); 256],
     gct_present: bool,
     gce_transparent: i16,
-    gce_disposal: u8,
-    bg_color: (u8, u8, u8),
-) -> bool {
+) -> Option<Rect> {
     // Image Descriptor: 9 bytes.
     if *cursor + 9 > buf.len() {
         log(s, b"[img] gif: img desc trunc");
-        return false;
+        return None;
     }
     let img_left = le_u16(buf, *cursor) as usize;
     let img_top = le_u16(buf, *cursor + 2) as usize;
@@ -290,7 +329,7 @@ unsafe fn decode_one_frame(
     *cursor += 9;
     if img_w == 0 || img_h == 0 || img_w > 4096 || img_h > 4096 {
         log(s, b"[img] gif: bad img dims");
-        return false;
+        return None;
     }
     if img_left + img_w > logical_w || img_top + img_h > logical_h {
         // Some GIFs encode sub-regions that overflow the logical
@@ -311,7 +350,7 @@ unsafe fn decode_one_frame(
     if lct_present {
         if *cursor + lct_size * 3 > buf.len() {
             log(s, b"[img] gif: LCT trunc");
-            return false;
+            return None;
         }
         for i in 0..lct_size {
             palette[i] = (buf[*cursor], buf[*cursor + 1], buf[*cursor + 2]);
@@ -319,30 +358,30 @@ unsafe fn decode_one_frame(
         }
     } else if !gct_present {
         log(s, b"[img] gif: no palette");
-        return false;
+        return None;
     }
 
     if *cursor >= buf.len() {
-        return false;
+        return None;
     }
     let min_code_size = buf[*cursor];
     *cursor += 1;
     if !(2..=8).contains(&min_code_size) {
         log(s, b"[img] gif: bad min code");
-        return false;
+        return None;
     }
 
     let indexed = ((*s.syscalls).heap_alloc)((img_w * img_h) as u32);
     if indexed.is_null() {
         log(s, b"[img] gif: indexed alloc fail");
-        return false;
+        return None;
     }
     let dict_bytes = LZW_DICT_SIZE * core::mem::size_of::<LzwEntry>();
     let dict_raw = ((*s.syscalls).heap_alloc)(dict_bytes as u32) as *mut LzwEntry;
     if dict_raw.is_null() {
         ((*s.syscalls).heap_free)(indexed);
         log(s, b"[img] gif: dict alloc fail");
-        return false;
+        return None;
     }
     let dict = core::slice::from_raw_parts_mut(dict_raw, LZW_DICT_SIZE);
 
@@ -351,7 +390,7 @@ unsafe fn decode_one_frame(
     if !ok {
         ((*s.syscalls).heap_free)(indexed);
         log(s, b"[img] gif: lzw decode fail");
-        return false;
+        return None;
     }
 
     // De-interlace if needed.
@@ -360,7 +399,7 @@ unsafe fn decode_one_frame(
         if scratch.is_null() {
             ((*s.syscalls).heap_free)(indexed);
             log(s, b"[img] gif: deint alloc fail");
-            return false;
+            return None;
         }
         deinterlace(indexed, scratch, img_w, img_h);
         ((*s.syscalls).heap_free)(indexed);
@@ -397,28 +436,7 @@ unsafe fn decode_one_frame(
     }
     ((*s.syscalls).heap_free)(pixel_src);
 
-    // Apply disposal AFTER this frame's pixels are visible — affects
-    // the canvas state seen by the NEXT frame's compositing.
-    match gce_disposal {
-        2 => {
-            // Restore-to-background within this frame's bounding box.
-            for ry in 0..clip_h {
-                let dst_row = (img_top + ry) * logical_w + img_left;
-                for rx in 0..clip_w {
-                    let p = (dst_row + rx) * 3;
-                    canvas[p] = bg_color.0;
-                    canvas[p + 1] = bg_color.1;
-                    canvas[p + 2] = bg_color.2;
-                }
-            }
-        }
-        3 => {
-            // Restore-to-previous: replace canvas with `prev`.
-            canvas.copy_from_slice(prev);
-        }
-        _ => {} // 0/1: leave as is
-    }
-    true
+    Some((img_left, img_top, clip_w, clip_h))
 }
 
 // ── Sub-block walker ─────────────────────────────────────────────────────

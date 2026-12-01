@@ -34,12 +34,6 @@
 //! `Documentation/userspace-api/media/v4l/ext-ctrls-codec-stateless.rst`, the
 //! published userspace API. No driver source is involved.
 
-#![allow(
-    dead_code,
-    reason = "the full uAPI surface is defined; providers use the subset their \
-              hardware path needs"
-)]
-
 use crate::hevc::{Pps, SliceType, Sps};
 
 // ─── SPS ────────────────────────────────────────────────────────────────────

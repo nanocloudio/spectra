@@ -13,17 +13,6 @@
 // The clipping table h264bsdClip is defined in h264bsd_intra_prediction.c
 // and imported here from the h264_intra sibling module.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::intra::*;
 use super::macroblock::*;
 use super::*;
@@ -302,7 +291,6 @@ pub unsafe fn h264bsdFilterPicture(image: &mut image_t, mb: *mut mbStorage_t) {
     }; 3];
 
     picWidthInMbs = image.width;
-    data = image.data;
     picSizeInMbs = picWidthInMbs * image.height;
 
     pMb = mb;

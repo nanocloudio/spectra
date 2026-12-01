@@ -11,17 +11,6 @@
 // No functions skipped: everything in these two files is reachable in
 // our build.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::*;
 
 /// Port helper: field-wise copy of strmData_t (C struct assignment).
@@ -1462,7 +1451,7 @@ pub fn h264bsdDecodePicOrderCnt(
     /* Variables */
 
     let mut i: u32;
-    let mut picOrderCnt: i32 = 0;
+    let mut picOrderCnt: i32;
     let frameNumOffset: u32;
     let mut absFrameNum: u32;
     let mut picOrderCntCycleCnt: u32 = 0;

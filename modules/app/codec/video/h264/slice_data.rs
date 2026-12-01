@@ -6,16 +6,6 @@
 // Skipped: h264bsdMarkSliceCorrupted — also defined in this C file,
 // but the cross-file signature manifest assigns it to the
 // `h264_storage` module; it is ported there, not here.
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
 
 use super::macroblock::*;
 use super::*;

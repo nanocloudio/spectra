@@ -1,15 +1,17 @@
 //! Unified Audio Decoder PIC Module
 //!
 //! Detects audio format from stream header and decodes accordingly.
-//! Supports WAV (PCM), MP3 (MPEG-1 Layer III), and AAC (ADTS-framed).
+//! Supports WAV (PCM), MP3 (MPEG-1, MPEG-2 and MPEG-2.5 Layer III), AAC (ADTS-framed) and
+//! FLAC (native `fLaC` streams, RFC 9639).
 //!
 //! # Format Detection
 //!
 //! First bytes of input determine codec:
-//! - `RIFF` (4 bytes) → WAV
+//! - `RIFF` or `RF64` (4 bytes) → WAV
 //! - `0xFF 0xFB/FA/F3/F2` (MPEG sync) → MP3
 //! - `ID3` (3 bytes) → MP3 (ID3 tag, then MPEG sync)
 //! - `0xFF 0xF0/F1/F8/F9` (ADTS sync) → AAC
+//! - `fLaC` (4 bytes) → FLAC
 //!
 //! # Stream Reset
 //!
@@ -73,6 +75,7 @@ pub unsafe fn __aeabi_memclr(dest: *mut u8, n: usize) {
     feature = "wav",
     feature = "mp3",
     feature = "aac",
+    feature = "flac",
     feature = "image",
     feature = "h264"
 )))]
@@ -109,7 +112,7 @@ use fluxor_rt::*;
 // Feature gates (RFC module_variants): a family compiles only when one of
 // its formats is enabled. The manifest's [[variant]] table drives which
 // features each prebuilt fmod carries — `codec.fmod` (default = full) has
-// everything; `codec-audio.fmod` has wav+mp3+aac only, dropping the image
+// everything; `codec-audio.fmod` has wav+mp3+aac+flac only, dropping the image
 // and video code, their state-union terms, and the large arena request.
 //
 // PIC builds keep the families private; host-test builds expose them so the
@@ -123,7 +126,7 @@ pub mod scale;
 // The decoders' byte source: the `encoded` channel, or the record pump's FIFO.
 pub mod input;
 
-#[cfg(any(feature = "wav", feature = "mp3", feature = "aac"))]
+#[cfg(any(feature = "wav", feature = "mp3", feature = "aac", feature = "flac"))]
 pub mod audio;
 
 #[cfg(feature = "image")]
@@ -170,10 +173,14 @@ const FMT_JPEG: u8 = 7;
 const FMT_MKV: u8 = 8;
 // video (record-fed: `video_in`)
 const FMT_ES_H264: u8 = 9;
+// image, appended after the video tags (never renumber)
+const FMT_QOI: u8 = 10;
+// audio, appended after QOI (never renumber)
+const FMT_FLAC: u8 = 11;
 
 #[inline(always)]
 fn is_image_format(fmt: u8) -> bool {
-    (FMT_BMP..=FMT_JPEG).contains(&fmt)
+    (FMT_BMP..=FMT_JPEG).contains(&fmt) || fmt == FMT_QOI
 }
 
 #[inline(always)]
@@ -221,7 +228,20 @@ const AAC_UNIT_MAX: usize = 8191 - ADTS_HEADER;
 /// full AAC frame's PCM out of its internal output buffer
 /// (1024 stereo i16 = 4096 B, emitted in one channel_write per tick
 /// in the current AAC IO_BUF_SIZE) plus a small safety margin.
-const HUP_QUIESCE_TICKS: u8 = 64;
+const HUP_QUIESCE_TICKS: u16 = 64;
+
+/// Room on `audio` that holds any audio decoder's largest single write: an
+/// MP3 granule pair, 1152 stereo s16 frames.
+const QUIET_ROOM: i32 = 1152 * 4;
+
+/// What an idle tick with `QUIET_ROOM` free counts towards the quiesce
+/// limit; an idle tick with less room counts 1. A small ring may hold a
+/// decoder's whole write back, so its evidence is weaker and the wait longer.
+const QUIET_STRONG: u16 = 16;
+
+/// The quiesce limit: `HUP_QUIESCE_TICKS` idle ticks with room, or 16 times
+/// as many without.
+const QUIET_LIMIT: u16 = HUP_QUIESCE_TICKS * QUIET_STRONG;
 
 // Per-feature state-union terms. A disabled feature contributes 0, so
 // the union — and therefore every instance's state footprint — shrinks
@@ -241,6 +261,11 @@ const MP3_STATE_SIZE: usize = 0;
 const AAC_STATE_SIZE: usize = core::mem::size_of::<audio::aac::AacState>();
 #[cfg(not(feature = "aac"))]
 const AAC_STATE_SIZE: usize = 0;
+
+#[cfg(feature = "flac")]
+const FLAC_STATE_SIZE: usize = core::mem::size_of::<audio::flac::FlacState>();
+#[cfg(not(feature = "flac"))]
+const FLAC_STATE_SIZE: usize = 0;
 
 #[cfg(feature = "image")]
 const IMG_STATE_SIZE: usize = core::mem::size_of::<image::ImageState>();
@@ -274,7 +299,10 @@ const fn max_size(a: usize, b: usize) -> usize {
 /// variant's multi-MB state down to ~32 KB.
 const CODEC_STATE_SIZE: usize = {
     let max = max_size(
-        max_size(max_size(WAV_STATE_SIZE, MP3_STATE_SIZE), AAC_STATE_SIZE),
+        max_size(
+            max_size(max_size(WAV_STATE_SIZE, MP3_STATE_SIZE), AAC_STATE_SIZE),
+            FLAC_STATE_SIZE,
+        ),
         max_size(IMG_STATE_SIZE, MKV_STATE_SIZE),
     );
     // Never 0, so `CodecBuf` stays a real field; then align up to 4 bytes.
@@ -309,7 +337,7 @@ struct DecoderState {
     /// before writing.
     out_chan: i32,
     pixels_chan: i32,
-    /// Active format: 0=detecting, 1=wav, 2=mp3, 3=aac, 4=bmp
+    /// Active format: an `FMT_*` tag (0=detecting)
     format: u8,
     /// Number of bytes in detect_buf
     detect_len: u8,
@@ -324,8 +352,11 @@ struct DecoderState {
     /// 8-note scale) because `host_browser_fetch` HUPs as soon as the
     /// response body is fully drained — even though the channel ring
     /// still had ~10 AAC frames buffered for the codec to decode.
-    hup_quiet_ticks: u8,
-    _pad_tc: [u8; 1],
+    ///
+    /// Only ticks on which the decoder wrote nothing count (see
+    /// `observe_audio`), so a decoder held up by a slow consumer keeps the
+    /// tail it has not decoded yet.
+    hup_quiet_ticks: u16,
     /// Tick counter for the per-codec heartbeat (every 5000 ticks).
     /// Drives the `[img] decoded (heartbeat)` re-emit + the sticky
     /// `last_err` replay, both of which exist because a one-shot
@@ -337,7 +368,7 @@ struct DecoderState {
     detect_buf: [u8; DETECT_BUF_SIZE],
     /// IO buffer used during detection phase
     detect_io: [u8; DETECT_IO_SIZE],
-    /// Codec state — overlay for WavState/Mp3State/AacState/ImageState
+    /// Codec state — overlay for WavState/Mp3State/AacState/FlacState/ImageState
     codec: CodecBuf,
 
     // ── Image-format staging ──
@@ -353,6 +384,20 @@ struct DecoderState {
     image_scale_mode: u8,
     _image_pad: u8,
     image_max_bytes: u32,
+
+    /// Encoded streams to decode before finishing (`streams`, 0: no limit).
+    streams_max: u32,
+    /// Encoded streams finished so far (audio and video; image files are
+    /// counted by the image family).
+    streams_done: u32,
+    /// The last audio decoder step: 0 wrote to `audio`, 1 wrote nothing,
+    /// 2 wrote nothing with `QUIET_ROOM` free.
+    audio_idle: u8,
+    _pad_ai: [u8; 3],
+    /// The AAC decoder states no rate, so the module does: the rate its
+    /// format record must carry before the decoder's first PCM (0: none
+    /// owed). Read from the ADTS header or the AudioSpecificConfig.
+    aac_rate_pending: u32,
 
     // ── Record input (`audio_in` / `video_in`) ──
     //
@@ -373,10 +418,10 @@ struct DecoderState {
     rec_raw_aac: u8,
     rec_carry_len: u16,
     aac_unit_len: u16,
-    /// Video: milliseconds per `pts` tick, Q16 — the PTS pacing clock. A
-    /// division per unit would be a 64-bit one the 32-bit PIC targets
-    /// cannot link, so the ratio is taken once, in 32 bits, per stream.
-    rec_ms_q16: u32,
+    /// Video: the stream's `clock_rate` (ticks per second), which rescales
+    /// each unit's `pts` to milliseconds exactly (D7). 0 until a video
+    /// stream binds; `stream_is_valid` refuses a zero clock.
+    rec_clock: u32,
     /// Streams refused (no decoder for the codec here) and record-stream
     /// faults. Counted, never silent.
     rec_refused: u32,
@@ -411,6 +456,12 @@ impl DecoderState {
     #[inline(always)]
     unsafe fn aac(&mut self) -> &mut audio::aac::AacState {
         &mut *(self.codec.0.as_mut_ptr() as *mut audio::aac::AacState)
+    }
+
+    #[cfg(feature = "flac")]
+    #[inline(always)]
+    unsafe fn flac(&mut self) -> &mut audio::flac::FlacState {
+        &mut *(self.codec.0.as_mut_ptr() as *mut audio::flac::FlacState)
     }
 
     #[cfg(feature = "image")]
@@ -458,6 +509,12 @@ mod params_def {
 
         4, max_bytes, u32, 8388608
             => |s, d, len| { s.image_max_bytes = p_u32(d, len, 0, 8388608); };
+
+        // How many encoded streams (files) to decode on `encoded` before
+        // finishing, which hangs up `audio` and `pixels` so the graph after
+        // them can end. 0 keeps decoding stream after stream.
+        5, streams, u32, 0
+            => |s, d, len| { s.streams_max = p_u32(d, len, 0, 0); };
     }
 }
 
@@ -503,15 +560,17 @@ fn detect_format(buf: &[u8; DETECT_BUF_SIZE], len: u8) -> u8 {
             image::ImageFormat::Gif => FMT_GIF,
             image::ImageFormat::Png => FMT_PNG,
             image::ImageFormat::Jpeg => FMT_JPEG,
+            image::ImageFormat::Qoi => FMT_QOI,
         };
     }
 
-    #[cfg(any(feature = "wav", feature = "mp3", feature = "aac"))]
+    #[cfg(any(feature = "wav", feature = "mp3", feature = "aac", feature = "flac"))]
     if let Some(f) = audio::detect(head) {
         return match f {
             audio::AudioFormat::Wav => FMT_WAV,
             audio::AudioFormat::Mp3 => FMT_MP3,
             audio::AudioFormat::Aac => FMT_AAC,
+            audio::AudioFormat::Flac => FMT_FLAC,
         };
     }
 
@@ -541,12 +600,30 @@ unsafe fn warn_unimplemented_scale_mode(sys: &SyscallTable, mode: u8) {
     }
 }
 
+/// Count one finished encoded stream; true when `streams` is reached and
+/// the module should finish.
+unsafe fn stream_ended(s: &mut DecoderState) -> bool {
+    s.streams_done = s.streams_done.saturating_add(1);
+    if s.streams_max != 0 && s.streams_done >= s.streams_max {
+        let m = b"[dec] streams done";
+        dev_log(s.sys(), 3, m.as_ptr(), m.len());
+        return true;
+    }
+    false
+}
+
 /// Reset decoder to format detection state.
 unsafe fn reset_to_detect(s: &mut DecoderState) {
+    // The one audio decoder holding heap gives it back before its state goes.
+    #[cfg(feature = "flac")]
+    if s.format == FMT_FLAC {
+        audio::flac::flac_release(s.flac());
+    }
     s.format = FMT_DETECTING;
     s.detect_len = 0;
     s.empty_reads = 0;
     s.hup_quiet_ticks = 0;
+    s.audio_idle = 0;
     // Zero the codec state
     __aeabi_memclr(s.codec.0.as_mut_ptr(), CODEC_STATE_SIZE);
 }
@@ -576,15 +653,27 @@ unsafe fn init_codec(s: &mut DecoderState) {
             audio::mp3::mp3_feed_detect(ms, detect_ptr, detect_len);
             dev_log(&*syscalls, 3, b"[dec] mp3".as_ptr(), 9);
         }
+        #[cfg(feature = "flac")]
+        FMT_FLAC => {
+            let fs = &mut *(codec_ptr as *mut audio::flac::FlacState);
+            audio::flac::flac_init(fs, syscalls, input::Input::channel(in_chan), out_chan);
+            audio::flac::flac_feed_detect(fs, detect_ptr, detect_len);
+            dev_log(&*syscalls, 3, b"[dec] flac".as_ptr(), 10);
+        }
         #[cfg(feature = "aac")]
         FMT_AAC => {
             let a = &mut *(codec_ptr as *mut audio::aac::AacState);
             audio::aac::aac_init(a, syscalls, input::Input::channel(in_chan), out_chan);
             audio::aac::aac_feed_detect(a, detect_ptr, detect_len);
             dev_log(&*syscalls, 3, b"[dec] aac".as_ptr(), 9);
+            let d = core::slice::from_raw_parts(detect_ptr, detect_len);
+            s.aac_rate_pending = match d {
+                [0xFF, b1, b2, ..] if b1 & 0xF6 == 0xF0 => aac_rate((b2 >> 2) & 0x0F),
+                _ => 0,
+            };
         }
         #[cfg(feature = "image")]
-        FMT_BMP | FMT_GIF | FMT_PNG | FMT_JPEG => {
+        FMT_BMP | FMT_GIF | FMT_PNG | FMT_JPEG | FMT_QOI => {
             // Image path emits on `pixels` (output port 1), not the
             // audio `out_chan` (output port 0). The parent looks
             // `pixels_chan` up via `dev_channel_port(.., 1, 1)` in
@@ -607,6 +696,7 @@ unsafe fn init_codec(s: &mut DecoderState) {
                 FMT_GIF => image::ImageFormat::Gif,
                 FMT_PNG => image::ImageFormat::Png,
                 FMT_JPEG => image::ImageFormat::Jpeg,
+                FMT_QOI => image::ImageFormat::Qoi,
                 _ => image::ImageFormat::Bmp,
             };
             image::image_init(img, syscalls, in_chan, pix_chan);
@@ -615,6 +705,7 @@ unsafe fn init_codec(s: &mut DecoderState) {
                 FMT_GIF => 1,
                 FMT_PNG => 2,
                 FMT_JPEG => 3,
+                FMT_QOI => 4,
                 _ => 0,
             });
             dev_log(&*syscalls, 3, tag.as_ptr(), tag.len());
@@ -633,7 +724,15 @@ unsafe fn init_codec(s: &mut DecoderState) {
 // The image family's log tags, one run of bytes rather than a table of
 // pointers a position-independent module cannot hold.
 #[cfg(feature = "image")]
-name_table!(IMAGE_TAGS = [b"[dec] bmp", b"[dec] gif", b"[dec] png", b"[dec] jpeg"]);
+name_table!(
+    IMAGE_TAGS = [
+        b"[dec] bmp",
+        b"[dec] gif",
+        b"[dec] png",
+        b"[dec] jpeg",
+        b"[dec] qoi"
+    ]
+);
 
 /// Stage the video decoder's parameters in the codec union. Video emits on
 /// `pixels` (output port 1), like the image path, and shares its params.
@@ -690,6 +789,49 @@ fn adts_template(asc: &[u8]) -> Option<[u8; ADTS_HEADER]> {
     ])
 }
 
+/// ISO/IEC 14496-3 Table 1.18: the sampling frequency of an index; 0 for
+/// the reserved and escape values.
+#[cfg(feature = "aac")]
+fn aac_rate(index: u8) -> u32 {
+    const RATES: [u32; 13] = [
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+    ];
+    RATES.get(index as usize).copied().unwrap_or(0)
+}
+
+/// `aac_rate_pending` when the rate comes from the first ADTS-framed unit.
+#[cfg(feature = "aac")]
+const AAC_RATE_FROM_UNIT: u32 = u32::MAX;
+
+/// One AAC step, after the format record that states the stream's rate.
+/// Without it a sink takes the contract's default (48 kHz) and plays a
+/// 44.1 kHz stream 9% fast. The record goes first, whole, or the decoder
+/// waits.
+#[cfg(feature = "aac")]
+unsafe fn aac_step_stated(s: &mut DecoderState) -> StepReturn {
+    if s.aac_rate_pending == AAC_RATE_FROM_UNIT {
+        // No ADTS unit has arrived yet.
+        return if s.fifo.ended_and_drained() {
+            audio::aac::aac_step(s.aac())
+        } else {
+            StepReturn::Continue
+        };
+    }
+    if s.aac_rate_pending != 0 {
+        let rec = abi::contracts::audio_sample::format::encode(s.aac_rate_pending);
+        let len = abi::contracts::audio_sample::format::LEN;
+        let room = dev_channel_writable(s.sys(), s.out_chan);
+        if room >= 0 && (room as usize) < len {
+            return StepReturn::Continue;
+        }
+        if (s.sys().channel_write)(s.out_chan, rec.as_ptr(), len) != len as i32 {
+            return StepReturn::Continue;
+        }
+        s.aac_rate_pending = 0;
+    }
+    audio::aac::aac_step(s.aac())
+}
+
 /// Forget the record stream after a fault — the boundary is lost, or the
 /// producer broke the record order — and wait for a new one.
 unsafe fn record_fault(s: &mut DecoderState) {
@@ -731,6 +873,13 @@ unsafe fn open_record_stream(s: &mut DecoderState, st: &enc::Stream<'_>) {
             if s.rec_ok != 0 {
                 s.format = FMT_AAC;
                 audio::aac::aac_init(s.aac(), syscalls, fifo, out_chan);
+                // Raw units take the rate from the AudioSpecificConfig;
+                // ADTS-framed ones from the first unit's header.
+                s.aac_rate_pending = if s.rec_raw_aac != 0 {
+                    aac_rate((s.adts[2] >> 2) & 0x0F)
+                } else {
+                    AAC_RATE_FROM_UNIT
+                };
                 dev_log(&*syscalls, 3, b"[dec] es/aac".as_ptr(), 12);
             }
         }
@@ -743,10 +892,7 @@ unsafe fn open_record_stream(s: &mut DecoderState, st: &enc::Stream<'_>) {
         #[cfg(feature = "h264")]
         (enc::CODEC_H264, enc::PACKING_ANNEXB | enc::PACKING_LENGTH_PREFIXED) if !audio => {
             s.format = FMT_ES_H264;
-            // `stream_is_valid` refused a zero clock; `NonZeroU32` says so to
-            // the compiler, which then emits no divide-by-zero panic path.
-            s.rec_ms_q16 = core::num::NonZeroU32::new(st.clock_rate)
-                .map_or(0, |clock| (1000u32 << 16) / clock);
+            s.rec_clock = st.clock_rate;
             let pix_chan = s.pixels_chan;
             let mkv = stage_video(s);
             video::es_init(mkv, syscalls, pix_chan);
@@ -774,7 +920,9 @@ unsafe fn feed_video_unit(s: &mut DecoderState, flags: u8, pts: i64, payload: &[
     let first = s.rec_in_unit == 0;
     let last = flags & enc::FLAG_CONTINUES == 0;
     let truncated = flags & enc::FLAG_TRUNCATED != 0;
-    let pts_ms = ((pts.max(0) as u64) * u64::from(s.rec_ms_q16)) >> 16;
+    // Exact and signed: pre-roll (negative) pts keeps its sign (D7).
+    let pts_ms = core::num::NonZeroU32::new(s.rec_clock)
+        .map_or(0, |clock| video::mul_div_floor(pts, 1000, clock));
     video::es_unit(s.mkv(), first, last, truncated, pts_ms, payload);
     s.rec_in_unit = u8::from(!last);
     true
@@ -811,10 +959,20 @@ unsafe fn feed_audio_unit(s: &mut DecoderState, flags: u8, payload: &[u8]) -> bo
                 s.fifo.push(&s.aac_unit[..len]);
             }
         }
-    } else if !truncated && !s.fifo.push(payload) {
-        // Self-delimiting frames (ADTS, MPEG audio) go through as they arrive;
-        // a truncated tail is skipped and the decoder resyncs on the next frame.
-        return false;
+    } else {
+        #[cfg(feature = "aac")]
+        if s.format == FMT_AAC && s.aac_rate_pending == AAC_RATE_FROM_UNIT {
+            s.aac_rate_pending = match payload {
+                [0xFF, b1, b2, ..] if b1 & 0xF6 == 0xF0 => aac_rate((b2 >> 2) & 0x0F),
+                _ => 0,
+            };
+        }
+        if !truncated && !s.fifo.push(payload) {
+            // Self-delimiting frames (ADTS, MPEG audio) go through as they
+            // arrive; a truncated tail is skipped and the decoder resyncs on
+            // the next frame.
+            return false;
+        }
     }
     s.rec_in_unit = u8::from(!last);
     true
@@ -898,37 +1056,76 @@ unsafe fn step_records(s: &mut DecoderState) -> StepReturn {
             if video::mkv_is_done(s.mkv()) {
                 dev_log(s.sys(), 3, b"[dec] es done".as_ptr(), 13);
                 close_record_stream(s);
+                if stream_ended(s) {
+                    return StepReturn::Done;
+                }
             }
             r
         }
         #[cfg(feature = "mp3")]
         FMT_MP3 => {
-            let r = audio::mp3::mp3_step(s.mp3());
-            finish_audio_record_stream(s);
+            let r = observe_audio(s, |s| audio::mp3::mp3_step(s.mp3()));
+            if finish_audio_record_stream(s) && stream_ended(s) {
+                return StepReturn::Done;
+            }
             r
         }
         #[cfg(feature = "aac")]
         FMT_AAC => {
-            let r = audio::aac::aac_step(s.aac());
-            finish_audio_record_stream(s);
+            let r = observe_audio(s, |s| aac_step_stated(s));
+            if finish_audio_record_stream(s) && stream_ended(s) {
+                return StepReturn::Done;
+            }
             r
         }
         _ => StepReturn::Continue,
     }
 }
 
+/// Run one audio decoder step and record in `audio_idle` whether it wrote
+/// anything to `audio`. The quiesce window counts only idle steps.
+unsafe fn observe_audio<F: FnOnce(&mut DecoderState) -> StepReturn>(
+    s: &mut DecoderState,
+    step: F,
+) -> StepReturn {
+    let before = dev_channel_writable(s.sys(), s.out_chan);
+    let r = step(s);
+    let after = dev_channel_writable(s.sys(), s.out_chan);
+    s.audio_idle = if after != before {
+        0
+    } else if before >= QUIET_ROOM {
+        2
+    } else {
+        1
+    };
+    r
+}
+
+/// Count one tick of the quiesce window after the input has ended; true
+/// once the decoder has been idle long enough to hold nothing more.
+unsafe fn quiet_tick(s: &mut DecoderState) -> bool {
+    s.hup_quiet_ticks = match s.audio_idle {
+        2 => s.hup_quiet_ticks.saturating_add(QUIET_STRONG),
+        1 => s.hup_quiet_ticks.saturating_add(1),
+        _ => 0,
+    };
+    s.hup_quiet_ticks >= QUIET_LIMIT
+}
+
 /// An audio stream that ended and drained is given the same quiesce window
-/// as a hung-up channel, so the decoder emits the PCM it still holds.
-unsafe fn finish_audio_record_stream(s: &mut DecoderState) {
+/// as a hung-up channel, so the decoder emits the PCM it still holds. True
+/// when the stream is closed: one stream toward `streams`.
+unsafe fn finish_audio_record_stream(s: &mut DecoderState) -> bool {
     if !s.fifo.ended_and_drained() {
         s.hup_quiet_ticks = 0;
-        return;
+        return false;
     }
-    s.hup_quiet_ticks = s.hup_quiet_ticks.saturating_add(1);
-    if s.hup_quiet_ticks >= HUP_QUIESCE_TICKS {
+    if quiet_tick(s) {
         dev_log(s.sys(), 3, b"[dec] es done".as_ptr(), 13);
         close_record_stream(s);
+        return true;
     }
+    false
 }
 
 // ============================================================================
@@ -979,10 +1176,6 @@ fluxor_rt::module_facts! {
         64 * 1024
     },
 }
-
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
@@ -1083,9 +1276,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // from a dead module in UDP telemetry. One log line per ~5000
         // ticks names the detected format byte.
         if s.tick_count.is_multiple_of(5000) {
-            let mut msg = *b"[dec] hb fmt=0";
-            msg[13] = b'0' + (s.format % 10);
-            dev_log(s.sys(), 3, msg.as_ptr(), msg.len());
+            // One digit for tags 0–9 (unchanged), two from FMT_QOI (10) on.
+            let mut msg = *b"[dec] hb fmt=00";
+            let len = if s.format < 10 {
+                msg[13] = b'0' + s.format;
+                14
+            } else {
+                msg[13] = b'0' + (s.format / 10) % 10;
+                msg[14] = b'0' + s.format % 10;
+                15
+            };
+            dev_log(s.sys(), 3, msg.as_ptr(), len);
         }
         // Video-path heartbeat: frames out + ES fill + phase, so a
         // wedged hop is identifiable from one log line without
@@ -1203,6 +1404,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 // replays last_err) until fresh bytes arrive.
                 if !errored || has_new {
                     dev_channel_flush(s.sys(), s.in_chan);
+                    if stream_ended(s) {
+                        return StepReturn::Done;
+                    }
                     dev_log(s.sys(), 3, b"[dec] rst-mkv".as_ptr(), 13);
                     reset_to_detect(s);
                     return StepReturn::Continue;
@@ -1218,7 +1422,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let has_in = (in_poll as u32) & POLL_IN != 0;
 
             // Fast path: WAV has reached the header-declared
-            // `data_size` and upstream signalled HUP. The stream is
+            // `data_size` (FLAC: STREAMINFO's sample count) and upstream
+            // signalled HUP. The stream is
             // over — reset and FLUSH. The FLUSH both drops any
             // trailing junk (some WAV files carry metadata after
             // the data chunk) and clears HUP so a HUP-gated producer
@@ -1227,24 +1432,32 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let sub_done = match s.format {
                 #[cfg(feature = "wav")]
                 FMT_WAV => audio::wav::wav_is_done(s.wav()),
+                #[cfg(feature = "flac")]
+                FMT_FLAC => audio::flac::flac_is_done(s.flac()),
                 _ => false,
             };
             if has_hup && sub_done {
                 dev_log(&*sys_ptr, 3, b"[dec] rst-adv".as_ptr(), 13);
                 dev_channel_flush(&*sys_ptr, in_chan);
+                if stream_ended(s) {
+                    return StepReturn::Done;
+                }
                 reset_to_detect(s);
                 return StepReturn::Continue;
             }
 
             // Quiesce path: HUP is set and the ring has drained.
-            // Wait `HUP_QUIESCE_TICKS` consecutive ticks to give the
-            // sub-codec a chance to flush its internal output (the
-            // wasm fetch consumer drops the last 250 ms of audio
-            // without it), then FLUSH + reset.
+            // Wait for the sub-codec to stay idle (`quiet_tick`) so it can
+            // flush its internal output (the wasm fetch consumer drops the
+            // last 250 ms of audio without it, and a slow consumer holding
+            // the decoder back would lose the undecoded tail), then FLUSH +
+            // reset.
             if has_hup && !has_in {
-                s.hup_quiet_ticks = s.hup_quiet_ticks.saturating_add(1);
-                if s.hup_quiet_ticks >= HUP_QUIESCE_TICKS {
+                if quiet_tick(s) {
                     dev_channel_flush(&*sys_ptr, in_chan);
+                    if stream_ended(s) {
+                        return StepReturn::Done;
+                    }
                     dev_log(&*sys_ptr, 3, b"[dec] rst".as_ptr(), 9);
                     reset_to_detect(s);
                     return StepReturn::Continue;
@@ -1258,13 +1471,26 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // Dispatch to detected codec's step function
         match s.format {
             #[cfg(feature = "wav")]
-            FMT_WAV => audio::wav::wav_step(s.wav()),
+            FMT_WAV => observe_audio(s, |s| audio::wav::wav_step(s.wav())),
             #[cfg(feature = "mp3")]
-            FMT_MP3 => audio::mp3::mp3_step(s.mp3()),
+            FMT_MP3 => observe_audio(s, |s| audio::mp3::mp3_step(s.mp3())),
             #[cfg(feature = "aac")]
-            FMT_AAC => audio::aac::aac_step(s.aac()),
+            FMT_AAC => observe_audio(s, |s| aac_step_stated(s)),
+            #[cfg(feature = "flac")]
+            FMT_FLAC => observe_audio(s, |s| audio::flac::flac_step(s.flac())),
             #[cfg(feature = "image")]
-            FMT_BMP | FMT_GIF | FMT_PNG | FMT_JPEG => image::image_step(s.img()),
+            FMT_BMP | FMT_GIF | FMT_PNG | FMT_JPEG | FMT_QOI => {
+                let r = image::image_step(s.img());
+                // The image family runs its own end-of-file cycle and counts
+                // the files it has drained.
+                let files = s.img().files_done;
+                if s.streams_max != 0 && s.streams_done.saturating_add(files) >= s.streams_max {
+                    let m = b"[dec] streams done";
+                    dev_log(s.sys(), 3, m.as_ptr(), m.len());
+                    return StepReturn::Done;
+                }
+                r
+            }
             #[cfg(feature = "h264")]
             FMT_MKV => video::mkv_step(s.mkv()),
             _ => StepReturn::Continue,

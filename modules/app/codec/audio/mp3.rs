@@ -1,9 +1,14 @@
-// MP3 codec kernel for unified decoder.
+// MP3 codec kernel for unified decoder: Layer III of MPEG-1 (ISO 11172-3),
+// MPEG-2 at the lower sampling frequencies (ISO 13818-3) and MPEG-2.5.
 //
 // Pipeline (mirrors minimp3.h, lieff/minimp3, CC0):
 //   bitstream → frame buffer → side info → main_data → scalefactors
-//   → huffman → requantize → MS-stereo → reorder → antialias
+//   → huffman → requantize → MS / intensity stereo → reorder → antialias
 //   → IMDCT (long/short) → change_sign → DCT-II → synthesis → PCM i16
+//
+// Where it leaves minimp3 it follows the standards: the LSF side
+// information, scalefactors and band tables, intensity stereo (Section 8b),
+// and windowing each block by its own block type (Section 11).
 //
 // The DSP layer is fixed point throughout: `i32` samples, `i64` products and
 // accumulators, integer coefficient tables (formats in Section 5). It keeps
@@ -13,6 +18,7 @@
 use super::abi::contracts::audio_sample::format;
 use super::abi::SyscallTable;
 use super::{dev_log, fmt_i16_raw, fmt_u32_raw, POLL_IN, POLL_OUT};
+use core::num::NonZeroU32;
 use fluxor_rt::StepReturn;
 
 // ============================================================================
@@ -20,7 +26,6 @@ use fluxor_rt::StepReturn;
 // ============================================================================
 
 const IO_BUF_SIZE: usize = 256;
-const SAMPLES_PER_FRAME: usize = 1152;
 const SUBBANDS: usize = 32;
 const GRANULE_SAMPLES: usize = 576;
 
@@ -123,11 +128,24 @@ fn br_skip_bits(r: &mut BitReader, count: usize) -> i32 {
 // Section 2: Frame header parsing
 // ============================================================================
 
+// Layer III bitrates in kb/s by bitrate_index: MPEG-1 (ISO 11172-3
+// §2.4.2.3), then the lower sampling frequencies of MPEG-2 (ISO 13818-3
+// §2.4.2.3), which MPEG-2.5 shares. Index 0 (free format) and 15 are not
+// decoded.
 static BITRATE_TABLE: [u16; 16] = [
     0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
 ];
+static BITRATE_TABLE_LSF: [u16; 16] = [
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+];
 
+// Sampling frequencies by sampling_frequency index, one row per version:
+// MPEG-1 (ID 1), MPEG-2 (ID 0, ISO 13818-3), and MPEG-2.5 (the unofficial
+// extension that reuses ID 0 behind a cleared twelfth sync bit). Every rate
+// is distinct, so the rate alone selects the scalefactor band tables.
 static SAMPLE_RATE_TABLE: [u32; 4] = [44100, 48000, 32000, 0];
+static SAMPLE_RATE_TABLE_MPEG2: [u32; 4] = [22050, 24000, 16000, 0];
+static SAMPLE_RATE_TABLE_MPEG25: [u32; 4] = [11025, 12000, 8000, 0];
 
 const SLEN_TABLE: [(u8, u8); 16] = [
     (0, 0),
@@ -152,8 +170,26 @@ const PRETAB: [i32; 22] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0,
 ];
 
-/// Parse header from 4 bytes at ptr. Returns frame_size or 0 on error.
-/// Also writes sample_rate, channels, channel_mode, mode_extension, has_crc.
+// nr_of_sfb of ISO 13818-3 §2.4.3.2 (Table "number of scalefactor bands
+// per partition"): how many scalefactors each of the four slen partitions
+// carries. Rows: the scalefac_compress range (0..400, 400..500, 500..512,
+// then the three ranges of the intensity-stereo right channel); columns:
+// long blocks, short blocks, mixed blocks. Short counts are in windows
+// (three per band); a mixed row's first entry is its six long bands.
+static NR_OF_SFB: [[[u8; 4]; 3]; 6] = [
+    [[6, 5, 5, 5], [9, 9, 9, 9], [6, 9, 9, 9]],
+    [[6, 5, 7, 3], [9, 9, 12, 6], [6, 9, 12, 6]],
+    [[11, 10, 0, 0], [18, 18, 0, 0], [15, 18, 0, 0]],
+    [[7, 7, 7, 0], [12, 12, 12, 0], [6, 15, 12, 0]],
+    [[6, 6, 6, 3], [12, 9, 9, 6], [6, 12, 9, 6]],
+    [[8, 8, 5, 0], [15, 12, 9, 0], [6, 18, 9, 0]],
+];
+
+/// Parse header from 4 bytes at ptr. Returns 0, or a negative code when the
+/// header is not a Layer III frame this decoder takes. Writes sample_rate,
+/// channels, channel_mode, mode_extension, has_crc, the frame size, and
+/// whether the frame is a lower-sampling-frequency one (MPEG-2 or MPEG-2.5:
+/// one granule of 576 samples, the LSF side information and scalefactors).
 fn parse_header(
     ptr: *const u8,
     out_sample_rate: &mut u32,
@@ -162,6 +198,7 @@ fn parse_header(
     out_mode_ext: &mut u8,
     out_has_crc: &mut u8,
     out_frame_size: &mut usize,
+    out_lsf: &mut u8,
 ) -> i32 {
     unsafe {
         let b0 = *ptr.add(0);
@@ -177,9 +214,11 @@ fn parse_header(
         let layer_bits = (b1 >> 1) & 0x03;
         let protection_bit = b1 & 0x01;
 
-        if version_bits != 3 {
+        // 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5, 1 reserved.
+        if version_bits == 1 {
             return -8;
         }
+        let lsf = version_bits != 3;
         if layer_bits != 1 {
             return -8;
         }
@@ -191,7 +230,11 @@ fn parse_header(
         if bitrate_index >= 16 {
             return -2;
         }
-        let bitrate_kbps = *BITRATE_TABLE.as_ptr().add(bitrate_index);
+        let bitrate_kbps = if lsf {
+            *BITRATE_TABLE_LSF.as_ptr().add(bitrate_index)
+        } else {
+            *BITRATE_TABLE.as_ptr().add(bitrate_index)
+        };
         if bitrate_kbps == 0 {
             return -2;
         }
@@ -199,17 +242,25 @@ fn parse_header(
         if sample_rate_index >= 4 {
             return -2;
         }
-        let sample_rate = *SAMPLE_RATE_TABLE.as_ptr().add(sample_rate_index);
-        if sample_rate == 0 {
+        let rates = match version_bits {
+            3 => SAMPLE_RATE_TABLE.as_ptr(),
+            2 => SAMPLE_RATE_TABLE_MPEG2.as_ptr(),
+            _ => SAMPLE_RATE_TABLE_MPEG25.as_ptr(),
+        };
+        let sample_rate = *rates.add(sample_rate_index);
+        let Some(rate_nz) = NonZeroU32::new(sample_rate) else {
             return -2;
-        }
+        };
 
         let channel_mode_bits = (b3 >> 6) & 0x03;
         let mode_extension = (b3 >> 4) & 0x03;
 
         let channels = if channel_mode_bits == 3 { 1u8 } else { 2u8 };
 
-        let frame_size = (144 * (bitrate_kbps as u32) * 1000 / sample_rate) as usize
+        // Bytes per frame: samples per frame / 8 × bitrate / rate, the
+        // samples being 1152 (MPEG-1) or 576 (LSF); at most 1441.
+        let bytes_per_kbps: u32 = if lsf { 72 } else { 144 };
+        let frame_size = (bytes_per_kbps * (bitrate_kbps as u32) * 1000 / rate_nz) as usize
             + if padding { 1 } else { 0 };
 
         *out_sample_rate = sample_rate;
@@ -218,6 +269,7 @@ fn parse_header(
         *out_mode_ext = mode_extension;
         *out_has_crc = if protection_bit == 0 { 1 } else { 0 };
         *out_frame_size = frame_size;
+        *out_lsf = lsf as u8;
 
         0
     }
@@ -280,6 +332,10 @@ struct BsCached {
     sh: i32,
     next: *const u8,
     limit: *const u8,
+    /// Bytes taken into the cache, counting the zero bytes that stand in
+    /// for those past `limit`, so that the bit position stays exact when a
+    /// granule's data ends at the end of the buffer.
+    loaded: usize,
 }
 
 fn bs_cached_new(data: *const u8, byte_offset: usize, data_len: usize) -> BsCached {
@@ -305,6 +361,7 @@ fn bs_cached_new(data: *const u8, byte_offset: usize, data_len: usize) -> BsCach
             sh,
             next,
             limit,
+            loaded: init_bytes,
         }
     }
 }
@@ -321,6 +378,12 @@ impl BsCached {
         self.sh += n as i32;
     }
 
+    /// Bits read since the first byte the reader was given.
+    #[inline(always)]
+    fn bit_pos(&self) -> usize {
+        (self.loaded as isize * 8 + self.sh as isize - 24) as usize
+    }
+
     #[inline(always)]
     fn check(&mut self) {
         unsafe {
@@ -329,6 +392,7 @@ impl BsCached {
                     self.cache |= (*self.next as u32) << self.sh as u32;
                     self.next = self.next.add(1);
                 }
+                self.loaded += 1;
                 self.sh -= 8;
             }
         }
@@ -431,67 +495,26 @@ fn decode_quad_signs(bs: &mut BsCached, leaf: i32) -> (i32, i32, i32, i32) {
 // Section 4: Spectral data decoding (tree-based Huffman)
 // ============================================================================
 
-/// Compute the line boundary covered by the first `n_sfb_windows` entries of
-/// the granule's sfbtab. For long blocks the sfbtab is the long-band table
-/// (one entry per SFB). For pure short, each SFB has 3 windows of the same
-/// width. For mixed, the first 8 SFBs are long widths, then short widths × 3
-/// starting at SFB index 3.
-fn region_boundary_lines(
-    n_sfb_windows: usize,
-    block_type: u8,
-    mixed: bool,
-    sample_rate: u32,
-) -> usize {
+/// The line where a big_values region ends: after `n_sfb_windows` long
+/// bands for a long block; for short and mixed blocks region0 is 36 lines
+/// (72 at 8 kHz) and region1 the rest, as ffmpeg and ISO 11172-3 place them
+/// (an LSF mixed block's region0 also ends at line 36, not at long band 8).
+fn region_boundary_lines(n_sfb_windows: usize, block_type: u8, sample_rate: u32) -> usize {
     unsafe {
         if block_type != 2 {
             let t = get_sfb_table(sample_rate);
             let i = n_sfb_windows.min(22);
             return *t.add(i);
         }
-        if !mixed {
-            let widths = get_sfb_short_widths(sample_rate);
-            let mut lines = 0usize;
-            let mut walked = 0usize;
-            let mut sfb = 0usize;
-            while walked < n_sfb_windows && sfb < 13 {
-                let w = *widths.add(sfb) as usize;
-                if w == 0 {
-                    break;
-                }
-                let mut win = 0;
-                while win < 3 && walked < n_sfb_windows {
-                    lines += w;
-                    walked += 1;
-                    win += 1;
-                }
-                sfb += 1;
-            }
-            return lines;
+        // Short and mixed blocks: region0 is the first three short bands of
+        // all three windows (36 lines; 72 at 8 kHz, whose short bands are
+        // twice as wide), and region1 runs to the end (region2 is empty).
+        // For a mixed block that is the long part at every rate.
+        if n_sfb_windows <= 9 {
+            9 * *get_sfb_short_widths(sample_rate) as usize
+        } else {
+            GRANULE_SAMPLES
         }
-        // Mixed: first 8 long SFBs (MPEG-1), then short × 3 starting at sfb=3.
-        let t = get_sfb_table(sample_rate);
-        let n_long: usize = 8;
-        if n_sfb_windows <= n_long {
-            return *t.add(n_sfb_windows);
-        }
-        let mut lines = *t.add(n_long);
-        let widths = get_sfb_short_widths(sample_rate);
-        let mut walked = n_long;
-        let mut sfb = 3usize;
-        while walked < n_sfb_windows && sfb < 13 {
-            let w = *widths.add(sfb) as usize;
-            if w == 0 {
-                break;
-            }
-            let mut win = 0;
-            while win < 3 && walked < n_sfb_windows {
-                lines += w;
-                walked += 1;
-                win += 1;
-            }
-            sfb += 1;
-        }
-        lines
     }
 }
 
@@ -508,7 +531,6 @@ fn decode_spectral_data(
     part2_3_length: u16,
     output: *mut i32,
     block_type: u8,
-    mixed: bool,
     sample_rate: u32,
 ) -> i32 {
     unsafe {
@@ -520,12 +542,13 @@ fn decode_spectral_data(
 
         // Region boundaries: minimp3 walks `region_count[i] + 1` SFB-windows
         // per region. The line boundary depends on the block type's sfbtab.
+        // big_values counts pairs; more than 288 would run past the granule.
+        let big_values = big_values.min(288);
         let region0_end_raw =
-            region_boundary_lines(region0_count as usize + 1, block_type, mixed, sample_rate);
+            region_boundary_lines(region0_count as usize + 1, block_type, sample_rate);
         let region1_end_raw = region_boundary_lines(
             region0_count as usize + region1_count as usize + 2,
             block_type,
-            mixed,
             sample_rate,
         );
         let region0_end = if region0_end_raw < big_values as usize * 2 {
@@ -573,21 +596,21 @@ fn decode_spectral_data(
             ri += 1;
         }
 
-        // count1 region: quads until the granule's bits run out. The cache
-        // holds `24 - sh` unread bits of the `next - start` bytes loaded, so
-        // the absolute position of the next unread bit is the expression
-        // below. A quad whose codeword ends past `part2_3_length` belongs to
-        // the next granule and is dropped (ISO 11172-3 §2.4.3.4.6); one whose
-        // codeword fits is kept whole, sign bits included.
+        // count1 region: quads until the granule's bits run out. A quad that
+        // ends past `part2_3_length`, its sign bits included, is not part of
+        // this granule and is dropped (ISO 11172-3 §2.4.2.7: part2_3_length
+        // bounds the granule's Huffman data).
+        let base_bit = byte_off * 8;
         let mut pos = big_values_end;
         while pos + 3 < 576 {
-            let leaf = decode_quad_leaf(&mut bs, count1table_select);
-            let loaded = bs.next.offset_from(reader.data.add(byte_off)) as i32;
-            let bit = byte_off as i32 * 8 + loaded * 8 - 24 + bs.sh;
-            if bit > part2_3_end as i32 {
+            if base_bit + bs.bit_pos() >= part2_3_end {
                 break;
             }
+            let leaf = decode_quad_leaf(&mut bs, count1table_select);
             let (v, w, x, y) = decode_quad_signs(&mut bs, leaf);
+            if base_bit + bs.bit_pos() > part2_3_end {
+                break;
+            }
             *output.add(pos) = v;
             *output.add(pos + 1) = w;
             *output.add(pos + 2) = x;
@@ -622,12 +645,14 @@ const FRAC_BITS: u32 = 23;
 
 // Bounds that keep every stage inside `i32` whatever the bitstream says.
 //
-// LINE_MAX caps a requantised line. MS stereo (×2), the antialias butterflies
-// (×√2) and the IMDCT with the overlap its previous granule carries in grow a
-// line by at most 2 × √2 × 16.2 < 46× — 16.2 is the long and stop windows'
-// exact worst case over every intermediate and output, short blocks 5.4 — so
-// 46 × 2^25 < 2^31. 2^25 is 4.0 in the working amplitude, about 7× the
-// loudest line a full-scale stream produces.
+// LINE_MAX caps a requantised line. MS stereo (×2; an intensity band's gain
+// is at most √2), the antialias butterflies (×√2) and the IMDCT's transform
+// grow a line by at most 2 × √2 × 16.2 < 46× — 16.2 is the 36-point
+// transform's worst case over every intermediate and windowed output, short
+// blocks 5.4 — so 46 × 2^25 < 2^31. An IMDCT output adds the previous
+// block's windowed tail and is saturated at SUBBAND_MAX, so no block
+// sequence can overflow it. 2^25 is 4.0 in the working amplitude, about 7×
+// the loudest line a full-scale stream produces.
 const LINE_MAX: i32 = 1 << 25;
 // SUBBAND_MAX caps a subband sample entering the polyphase DCT-II, whose
 // intermediates reach at most 76× its largest input (exactly 75.99; 32× at
@@ -711,8 +736,13 @@ fn l3_pow_43(x: i32) -> (u32, u32) {
     let sign = 2i32.wrapping_mul(xv) & 64;
     let num = (xv & 63) - sign;
     let den = (xv & !63) + sign;
-    // frac = num / den, |frac| <= 1/32, in Q25 (num << 25 stays below 2^30).
-    let frac = ((num << 25) / den) as i64;
+    // frac = num / den, |frac| <= 1/32, in Q25 (num << 25 stays below 2^30),
+    // truncated toward zero; den is at least 128 (x > 128).
+    let Some(den) = NonZeroU32::new(den as u32) else {
+        return (0, 0);
+    };
+    let mag = ((num.unsigned_abs() << 25) / den) as i64;
+    let frac = if num < 0 { -mag } else { mag };
     let inner = POW43_C1 + ((frac * POW43_C2) >> 25);
     let poly = (1i64 << 30) + ((frac * inner) >> 25);
     let lookup = unsafe { *G_POW43.as_ptr().add(((xv + sign) >> 6) as usize) };
@@ -779,13 +809,34 @@ static SFB_LONG_32000: [usize; 23] = [
     576,
 ];
 
+// The lower sampling frequencies (ISO 13818-3 Table B.2; 11.025 and 12 kHz,
+// MPEG-2.5, share the 16 kHz bands, and 8 kHz doubles them).
+static SFB_LONG_22050: [usize; 23] = [
+    0, 6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 116, 140, 168, 200, 238, 284, 336, 396, 464, 522,
+    576,
+];
+static SFB_LONG_24000: [usize; 23] = [
+    0, 6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 114, 136, 162, 194, 232, 278, 332, 394, 464, 540,
+    576,
+];
+static SFB_LONG_16000: [usize; 23] = [
+    0, 6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 116, 140, 168, 200, 238, 284, 336, 396, 464, 522,
+    576,
+];
+static SFB_LONG_8000: [usize; 23] = [
+    0, 12, 24, 36, 48, 60, 72, 88, 108, 132, 160, 192, 232, 280, 336, 400, 476, 566, 568, 570, 572,
+    574, 576,
+];
+
 fn get_sfb_table(sample_rate: u32) -> *const usize {
-    if sample_rate == 48000 {
-        SFB_LONG_48000.as_ptr()
-    } else if sample_rate == 32000 {
-        SFB_LONG_32000.as_ptr()
-    } else {
-        SFB_LONG_44100.as_ptr()
+    match sample_rate {
+        48000 => SFB_LONG_48000.as_ptr(),
+        32000 => SFB_LONG_32000.as_ptr(),
+        22050 => SFB_LONG_22050.as_ptr(),
+        24000 => SFB_LONG_24000.as_ptr(),
+        16000 | 11025 | 12000 => SFB_LONG_16000.as_ptr(),
+        8000 => SFB_LONG_8000.as_ptr(),
+        _ => SFB_LONG_44100.as_ptr(),
     }
 }
 
@@ -795,13 +846,31 @@ static SFB_SHORT_W_48000: [u8; 14] = [4, 4, 4, 4, 6, 6, 10, 12, 14, 16, 20, 26, 
 static SFB_SHORT_W_44100: [u8; 14] = [4, 4, 4, 4, 6, 8, 10, 12, 14, 18, 22, 30, 56, 0];
 static SFB_SHORT_W_32000: [u8; 14] = [4, 4, 4, 4, 6, 8, 12, 16, 20, 26, 34, 42, 12, 0];
 
+static SFB_SHORT_W_22050: [u8; 14] = [4, 4, 4, 6, 6, 8, 10, 14, 18, 26, 32, 42, 18, 0];
+static SFB_SHORT_W_24000: [u8; 14] = [4, 4, 4, 6, 8, 10, 12, 14, 18, 24, 32, 44, 12, 0];
+static SFB_SHORT_W_16000: [u8; 14] = [4, 4, 4, 6, 8, 10, 12, 14, 18, 24, 30, 40, 18, 0];
+static SFB_SHORT_W_8000: [u8; 14] = [8, 8, 8, 12, 16, 20, 24, 28, 36, 2, 2, 2, 26, 0];
+
 fn get_sfb_short_widths(sample_rate: u32) -> *const u8 {
-    if sample_rate == 48000 {
-        SFB_SHORT_W_48000.as_ptr()
-    } else if sample_rate == 32000 {
-        SFB_SHORT_W_32000.as_ptr()
+    match sample_rate {
+        48000 => SFB_SHORT_W_48000.as_ptr(),
+        32000 => SFB_SHORT_W_32000.as_ptr(),
+        22050 => SFB_SHORT_W_22050.as_ptr(),
+        24000 => SFB_SHORT_W_24000.as_ptr(),
+        16000 | 11025 | 12000 => SFB_SHORT_W_16000.as_ptr(),
+        8000 => SFB_SHORT_W_8000.as_ptr(),
+        _ => SFB_SHORT_W_44100.as_ptr(),
+    }
+}
+
+/// The long scalefactor bands a mixed block keeps before its short bands
+/// (which start at short band 3): 8 for MPEG-1, 6 for LSF (ISO 13818-3
+/// §2.4.3.2). Both end at line 36, or 72 at 8 kHz.
+fn mixed_long_sfbs(lsf: bool) -> usize {
+    if lsf {
+        6
     } else {
-        SFB_SHORT_W_44100.as_ptr()
+        8
     }
 }
 
@@ -825,6 +894,7 @@ fn get_sfb_short_widths(sample_rate: u32) -> *const u8 {
 /// - `mixed`: mixed_block_flag (only meaningful when block_type==2)
 /// - `subblock_gain[3]`: short-block per-window gain (block_type==2)
 /// - `sample_rate`, `ms_stereo`: needed for gain adjustment
+/// - `lsf`: an MPEG-2/2.5 granule (its mixed blocks keep 6 long bands)
 fn requantize(
     is: *const i32,
     freq: *mut i32,
@@ -837,6 +907,7 @@ fn requantize(
     preflag: bool,
     sample_rate: u32,
     ms_stereo: bool,
+    lsf: bool,
 ) {
     unsafe {
         // gain_exp = global_gain + BITS_DEQUANTIZER_OUT*4 - 210 - (MS?2:0)
@@ -887,29 +958,12 @@ fn requantize(
                 pos += 1;
             }
         } else if block_type == 2 && mixed {
-            // MIXED BLOCK — long bands 0..7 (lines 0..35 for 44.1/48k; 0..71 for 32k),
-            // then short SFBs starting where long bands end.
-            // For 32 kHz the spec uses 4 long bands (8 SFBs at this rate produce
-            // 4 polyphase subbands × 18 lines = 72 lines); for 44.1/48 it's 2
-            // subbands × 18 = 36 lines.
-            //
-            // We compute "long_sfb_count" = number of long SFBs covered by the
-            // mixed long-portion: 8 for 44.1/48, and per minimp3 for 32 kHz
-            // the first 4 polyphase subbands cover SFBs 0..11 (72 lines).
-            // Look up the actual boundary at line `n_long_lines` to find the
-            // matching SFB count.
+            // MIXED BLOCK — the long bands up to line 36 (72 at 8 kHz),
+            // `mixed_long_sfbs` of them, then the short bands from short
+            // band 3 on. Scalefactor slots follow the order they are read
+            // in: the long bands, then three per short band.
             let long_table = get_sfb_table(sample_rate);
-            let n_long_subbands = if sample_rate == 32000 { 4 } else { 2 };
-            let n_long_lines = n_long_subbands * 18;
-            // Find long_sfb_count such that long_table[long_sfb_count] == n_long_lines
-            let mut long_sfb_count: usize = 0;
-            while long_sfb_count < 22 {
-                if *long_table.add(long_sfb_count + 1) >= n_long_lines {
-                    break;
-                }
-                long_sfb_count += 1;
-            }
-            long_sfb_count += 1; // make it count, not last-index
+            let long_sfb_count = mixed_long_sfbs(lsf);
 
             // Pass A: long bands 0..long_sfb_count-1
             let mut pos: usize = 0;
@@ -918,8 +972,8 @@ fn requantize(
                 let a = *long_table.add(sfb);
                 let b = *long_table.add(sfb + 1);
                 let w = b - a;
-                let sf_val: i32 = if sfb < 39 { *scf.add(sfb) as i32 } else { 0 };
-                // Note: mixed blocks do NOT use preflag (only pure long blocks do).
+                let sf_val: i32 = *scf.add(sfb) as i32;
+                // pretab is zero over every mixed block's long bands.
                 let exp_q2 = ((sf_val as i32) << scf_shift) - gain_exp;
                 let mut k: usize = 0;
                 while k < w {
@@ -930,22 +984,7 @@ fn requantize(
                 sfb += 1;
             }
 
-            // Pass B: short SFBs starting at the same line position (`pos`).
-            // For 44.1/48k: long covers 36 lines (SFBs 0..7); short SFBs cover
-            // remaining 540 lines, indexed sfb_short = 3..12. For 32k: similar but
-            // long covers 72 lines.
-            //
-            // Scalefactor slot mapping for short part in mixed (matches
-            // decode_scalefactors): scf[long_sfb_count + (sfb_short - first_short)*3 + win].
-            //
-            // first_short = sfb index of the first short band beyond the long
-            // portion. For 44.1/48k long covers up to line 36 = SFB_SHORT[0..2]*3
-            // = 4*3+4*3+4*3 = 36 ✓ — so first_short = 3.
-            // For 32k long covers 72 lines = SFB_SHORT[0..5]*3 = 4+4+4+4+6+8 wait
-            // let me check: SFB_SHORT_W_32000[0..5] = [4,4,4,4,6,8]. Sum = 30
-            // × 3 windows = 90 — doesn't match 72. So 32k mixed doesn't cleanly
-            // map this way; minimp3 punts and rebases sfbtab at sfb_short = 3
-            // regardless. Match that.
+            // Pass B: short bands 3..12 from the same line position.
             let widths = get_sfb_short_widths(sample_rate);
             let first_short: usize = 3;
             let mut sfb_short: usize = first_short;
@@ -1032,6 +1071,190 @@ fn process_ms_stereo(freq_lines: *mut i32) {
             *freq_lines.add(i) = m + s;
             *right.add(i) = m - s;
             i += 1;
+        }
+    }
+}
+
+// ============================================================================
+// Section 8b: Intensity stereo (ISO 11172-3 §2.4.3.4.9.3, ISO 13818-3
+// §2.4.3.2), with mid/side on the bands below the intensity region
+// ============================================================================
+
+const ONE_Q30: i32 = 1 << 30;
+const SQRT2_Q30: i32 = 1518500250; // round(sqrt(2) × 2^30)
+
+// MPEG-1 intensity positions: the left channel's share of the coded
+// signal, k_L(p) = round(tan(pπ/12) / (1 + tan(pπ/12)) × 2^30); the right
+// channel's is k_L(6 - p). Position 7 is illegal.
+static IS_K_MPEG1: [i32; 7] = [
+    0, 226908346, 393016785, 536870912, 680725039, 846833478, 1073741824,
+];
+
+/// The (left, right) gains, Q30, of an intensity band at position `pos`, or
+/// `None` for an illegal position (the band is then coded as mid/side or
+/// left/right). `lsf_shift` is `None` for MPEG-1, and for LSF the
+/// intensity_scale bit (scalefac_compress & 1): the LSF gain is io^n with
+/// io = 2^(-1/4) or 2^(-1/2), n = (pos + 1) / 2, on the left for odd
+/// positions and on the right for even ones. An LSF band's illegal position
+/// is 2^slen - 1, its largest; a band coded with no bits (slen 0) is at
+/// position 0, which is legal. (ffmpeg instead takes every position below
+/// 16 as legal and every one above as illegal; the two agree below
+/// min(16, 2^slen - 1).) With mid/side on, the dequantiser
+/// already scaled both channels by 1/√2, which an intensity band undoes.
+fn is_gains(pos: u8, slen: u8, lsf_shift: Option<u32>, ms: bool) -> Option<(i32, i32)> {
+    let (kl, kr) = match lsf_shift {
+        None => {
+            if pos >= 7 {
+                return None;
+            }
+            unsafe {
+                (
+                    *IS_K_MPEG1.as_ptr().add(pos as usize),
+                    *IS_K_MPEG1.as_ptr().add(6 - pos as usize),
+                )
+            }
+        }
+        Some(sh) => {
+            if slen > 0 && (pos as u32) + 1 == 1u32 << slen {
+                return None;
+            }
+            // n quarter steps of attenuation: 2^(-n/4) from the Q31
+            // quarter-step table, shifted down to Q30 and by whole steps.
+            let n = (((pos as u32) + 1) >> 1) << sh;
+            let frac = unsafe { *G_EXPFRAC.as_ptr().add((n & 3) as usize) } as u64;
+            let shift = 1 + (n >> 2);
+            let k = ((frac + (1u64 << (shift - 1))) >> shift) as i32;
+            if pos == 0 {
+                (ONE_Q30, ONE_Q30)
+            } else if pos & 1 != 0 {
+                (k, ONE_Q30)
+            } else {
+                (ONE_Q30, k)
+            }
+        }
+    };
+    if ms {
+        Some((mul_q30(kl, SQRT2_Q30), mul_q30(kr, SQRT2_Q30)))
+    } else {
+        Some((kl, kr))
+    }
+}
+
+/// Whether any of the right channel's quantised lines in a band is non-zero.
+fn band_nonzero(q: *const i32, start: usize, len: usize) -> bool {
+    let mut j = 0;
+    while j < len {
+        if unsafe { *q.add(start + j) } != 0 {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// One band of a joint-stereo granule: intensity at `gains` (the left
+/// channel's lines carry the signal), else mid/side when it is on, else
+/// left/right as coded.
+fn stereo_band(fl: *mut i32, start: usize, len: usize, gains: Option<(i32, i32)>, ms: bool) {
+    unsafe {
+        let right = fl.add(GRANULE_SAMPLES);
+        let mut j = start;
+        while j < start + len {
+            let l = *fl.add(j);
+            let r = *right.add(j);
+            match gains {
+                Some((kl, kr)) => {
+                    *fl.add(j) = mul_q30(l, kl);
+                    *right.add(j) = mul_q30(l, kr);
+                }
+                None if ms => {
+                    *fl.add(j) = l + r;
+                    *right.add(j) = l - r;
+                }
+                None => {}
+            }
+            j += 1;
+        }
+    }
+}
+
+/// Intensity stereo over one granule, laid out by the right channel's
+/// blocks. Working down from the top band, a band is in the intensity
+/// region until the first band whose right-channel lines are not all zero
+/// (per window for short bands); from there down every band is mid/side or
+/// left/right. A band's position is its right-channel scalefactor; the top
+/// band, which has none, takes the one below it.
+fn process_intensity_stereo(
+    fl: *mut i32,
+    right_q: *const i32,
+    scf_r: *const u8,
+    is_slen: *const u8,
+    block_type: u8,
+    mixed: bool,
+    sample_rate: u32,
+    ms: bool,
+    lsf_shift: Option<u32>,
+) {
+    unsafe {
+        let long_table = get_sfb_table(sample_rate);
+        let lsf = lsf_shift.is_some();
+        let mut pos = GRANULE_SAMPLES;
+        let mut nonzero = false;
+        let long_end = if block_type == 2 {
+            let (short_start, long_end) = if mixed {
+                (3usize, mixed_long_sfbs(lsf))
+            } else {
+                (0, 0)
+            };
+            let widths = get_sfb_short_widths(sample_rate);
+            let mut found = [false; 3];
+            let mut sfb: usize = 13;
+            while sfb > short_start {
+                sfb -= 1;
+                let w = *widths.add(sfb) as usize;
+                let src = if sfb == 12 { 11 } else { sfb };
+                let slot = long_end + (src - short_start) * 3;
+                let mut win: usize = 3;
+                while win > 0 {
+                    win -= 1;
+                    pos -= w;
+                    let mut gains = None;
+                    if !found[win] {
+                        if band_nonzero(right_q, pos, w) {
+                            found[win] = true;
+                        } else {
+                            gains = is_gains(
+                                *scf_r.add(slot + win),
+                                *is_slen.add(slot + win),
+                                lsf_shift,
+                                ms,
+                            );
+                        }
+                    }
+                    stereo_band(fl, pos, w, gains, ms);
+                }
+            }
+            nonzero = found[0] || found[1] || found[2];
+            long_end
+        } else {
+            22
+        };
+        let mut sfb = long_end;
+        while sfb > 0 {
+            sfb -= 1;
+            let a = *long_table.add(sfb);
+            let w = *long_table.add(sfb + 1) - a;
+            pos = a;
+            let mut gains = None;
+            if !nonzero {
+                if band_nonzero(right_q, a, w) {
+                    nonzero = true;
+                } else {
+                    let src = if sfb == 21 { 20 } else { sfb };
+                    gains = is_gains(*scf_r.add(src), *is_slen.add(src), lsf_shift, ms);
+                }
+            }
+            stereo_band(fl, pos, w, gains, ms);
         }
     }
 }
@@ -1134,22 +1357,64 @@ static G_TWID9: [i32; 18] = [
     140151432, 46835961,
 ];
 
-// minimp3 g_mdct_window[0] = long block window: MDCT_WIN_LONG[i] =
-// round(cos((2i + 1)π/72) × 2^30) and MDCT_WIN_LONG[9 + i] =
-// round(sin((2i + 1)π/72) × 2^30), i in 0..9.
-static MDCT_WIN_LONG: [i32; 18] = [
-    1072719860, 1064555814, 1048289855, 1024045778, 992008094, 952420630, 905584669, 851856663,
-    791645512, 46835961, 140151432, 232400266, 322880394, 410903207, 495798798, 576921062,
-    653652607, 725409462,
+// The windows of ISO 11172-3 §2.4.3.4.10.3, in Q30, one per block type, each
+// applied to its own block's 36 IMDCT outputs. minimp3 instead windows the
+// previous granule's tail with the current block's window, which is exact
+// only for the block sequences an encoder should emit and not for the long
+// subbands of a mixed block; holding the tail windowed (`Mp3State::overlap`)
+// makes every sequence exact.
+//   normal (block_type 0): round(sin(π/36 (n + 1/2)) × 2^30), n in 0..36
+//   start (1): normal for n < 18, 1.0 for 18..24,
+//     round(sin(π/12 (n - 18 + 1/2)) × 2^30) for 24..30, 0 for 30..36
+//   stop (3): 0 for n < 6, round(sin(π/12 (n - 6 + 1/2)) × 2^30) for 6..12,
+//     1.0 for 12..18, normal for 18..36
+//   short (2), one 12-point window: round(sin(π/12 (n + 1/2)) × 2^30)
+#[rustfmt::skip]
+static WIN_LONG: [[i32; 36]; 3] = [
+    [
+        46835961, 140151432, 232400266, 322880394, 410903207, 495798798, 576921062, 653652607,
+        725409462, 791645512, 851856663, 905584669, 952420630, 992008094, 1024045778, 1048289855,
+        1064555814, 1072719860, 1072719860, 1064555814, 1048289855, 1024045778, 992008094,
+        952420630, 905584669, 851856663, 791645512, 725409462, 653652607, 576921062, 495798798,
+        410903207, 322880394, 232400266, 140151432, 46835961,
+    ],
+    [
+        46835961, 140151432, 232400266, 322880394, 410903207, 495798798, 576921062, 653652607,
+        725409462, 791645512, 851856663, 905584669, 952420630, 992008094, 1024045778, 1048289855,
+        1064555814, 1072719860, 1073741824, 1073741824, 1073741824, 1073741824, 1073741824,
+        1073741824, 1064555814, 992008094, 851856663, 653652607, 410903207, 140151432, 0, 0, 0, 0,
+        0, 0,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 140151432, 410903207, 653652607, 851856663, 992008094, 1064555814,
+        1073741824, 1073741824, 1073741824, 1073741824, 1073741824, 1073741824, 1072719860,
+        1064555814, 1048289855, 1024045778, 992008094, 952420630, 905584669, 851856663, 791645512,
+        725409462, 653652607, 576921062, 495798798, 410903207, 322880394, 232400266, 140151432,
+        46835961,
+    ],
+];
+static WIN_SHORT: [i32; 12] = [
+    140151432, 410903207, 653652607, 851856663, 992008094, 1064555814, 1064555814, 992008094,
+    851856663, 653652607, 410903207, 140151432,
 ];
 
-// minimp3 g_mdct_window[1] = stop block window (block_type == 3), in Q30:
-// 1.0 for i in 0..6, round(cos((2(i - 6) + 1)π/24) × 2^30) for i in 6..9,
-// 0 for i in 9..15, round(sin((2(i - 15) + 1)π/24) × 2^30) for i in 15..18.
-static MDCT_WIN_STOP: [i32; 18] = [
-    1073741824, 1073741824, 1073741824, 1073741824, 1073741824, 1073741824, 1064555814, 992008094,
-    851856663, 0, 0, 0, 0, 0, 0, 140151432, 410903207, 653652607,
-];
+/// The long window of a block type (0 normal, 1 start, 3 stop).
+fn long_window(block_type: u8) -> *const i32 {
+    let i = match block_type {
+        1 => 1,
+        3 => 2,
+        _ => 0,
+    };
+    unsafe { (*WIN_LONG.as_ptr().add(i)).as_ptr() }
+}
+
+/// A subband's output sample: the previous block's windowed tail plus this
+/// block's windowed head, saturated at `SUBBAND_MAX` (the synthesis clamps
+/// there anyway) so that no block sequence leaves `i32`.
+#[inline(always)]
+fn add_tail(tail: i32, head: i64) -> i32 {
+    (tail as i64 + head).clamp(-(SUBBAND_MAX as i64), SUBBAND_MAX as i64) as i32
+}
 
 // Rotation constants of the 9- and 3-point transforms, round(cos(θ) × 2^30).
 const COS_PI_9: i32 = 1008987269; // cos(π/9)
@@ -1209,7 +1474,12 @@ fn l3_dct3_9(y: *mut i32) {
     }
 }
 
-/// IMDCT-36 with overlap-add and windowing. Mirrors minimp3 L3_imdct36.
+/// IMDCT-36 with windowing and overlap-add, `nbands` subbands of 18 lines,
+/// each with 18 tail samples in `overlap`. The transform is minimp3's
+/// L3_imdct36; its outputs, unwindowed, are x[i] = -sum_i, x[17 - i] = sum_i
+/// (the head) and x[18 + i] = x[35 - i] = tail_i, i in 0..9, which `window`
+/// (this block's) weights before the head joins the stored tail and the
+/// tail is stored.
 fn l3_imdct36(grbuf: *mut i32, overlap: *mut i32, window: *const i32, nbands: usize) {
     unsafe {
         let mut gr = grbuf;
@@ -1242,22 +1512,23 @@ fn l3_imdct36(grbuf: *mut i32, overlap: *mut i32, window: *const i32, nbands: us
             let twid = G_TWID9.as_ptr();
             let mut i: usize = 0;
             while i < 9 {
-                let ovl = *ov.add(i) as i64;
                 let co_i = *co.as_ptr().add(i) as i64;
                 let si_i = *si.as_ptr().add(i) as i64;
                 let tw_c = *twid.add(i) as i64;
                 let tw_s = *twid.add(9 + i) as i64;
-                let w_c = *window.add(i) as i64;
-                let w_s = *window.add(9 + i) as i64;
                 let sum = round_q30(co_i * tw_s + si_i * tw_c) as i64;
-                *ov.add(i) = round_q30(co_i * tw_c - si_i * tw_s);
-                *gr.add(i) = round_q30(ovl * w_c - sum * w_s);
-                *gr.add(17 - i) = round_q30(ovl * w_s + sum * w_c);
+                let tail = round_q30(co_i * tw_c - si_i * tw_s) as i64;
+                let head_lo = round_q30(-sum * *window.add(i) as i64) as i64;
+                let head_hi = round_q30(sum * *window.add(17 - i) as i64) as i64;
+                *gr.add(i) = add_tail(*ov.add(i), head_lo);
+                *gr.add(17 - i) = add_tail(*ov.add(17 - i), head_hi);
+                *ov.add(i) = round_q30(tail * *window.add(18 + i) as i64);
+                *ov.add(17 - i) = round_q30(tail * *window.add(35 - i) as i64);
                 i += 1;
             }
 
             gr = gr.add(18);
-            ov = ov.add(9);
+            ov = ov.add(18);
             j += 1;
         }
     }
@@ -1275,9 +1546,11 @@ fn l3_idct3(x0: i32, x1: i32, x2: i32, dst: *mut i32) {
     }
 }
 
-/// IMDCT-12 (one short window). Mirrors minimp3 L3_imdct12. Reads spectral
-/// values at indices 0,3,6,9,12,15 (stride 3) of x and writes 6 output samples.
-fn l3_imdct12(x: *const i32, dst: *mut i32, overlap: *mut i32) {
+/// IMDCT-12 of one short window (minimp3 L3_imdct12's transform): reads the
+/// window's six lines at stride 3 from `x` and adds its 12 windowed outputs
+/// into `acc`. Unwindowed they are y[i] = -sum_i, y[5 - i] = sum_i and
+/// y[6 + i] = y[11 - i] = tail_i, i in 0..3.
+fn l3_imdct12(x: *const i32, acc: *mut i64) {
     unsafe {
         // minimp3 g_twid3 in Q30: round(cos(kπ/24) × 2^30) for k = 5, 3, 1,
         // then round(sin(kπ/24) × 2^30) for k = 5, 3, 1.
@@ -1307,70 +1580,67 @@ fn l3_imdct12(x: *const i32, dst: *mut i32, overlap: *mut i32) {
 
         let twid = [TW0, TW1, TW2, TW3, TW4, TW5];
         let tw = twid.as_ptr();
+        let win = WIN_SHORT.as_ptr();
         let mut i: usize = 0;
         while i < 3 {
-            let ovl = *overlap.add(i) as i64;
             let co_i = *co.as_ptr().add(i) as i64;
             let si_i = *si.as_ptr().add(i) as i64;
             let sum = round_q30(co_i * *tw.add(3 + i) as i64 + si_i * *tw.add(i) as i64) as i64;
-            *overlap.add(i) = round_q30(co_i * *tw.add(i) as i64 - si_i * *tw.add(3 + i) as i64);
-            *dst.add(i) = round_q30(ovl * *tw.add(2 - i) as i64 - sum * *tw.add(5 - i) as i64);
-            *dst.add(5 - i) = round_q30(ovl * *tw.add(5 - i) as i64 + sum * *tw.add(2 - i) as i64);
+            let tail = round_q30(co_i * *tw.add(i) as i64 - si_i * *tw.add(3 + i) as i64) as i64;
+            *acc.add(i) += round_q30(-sum * *win.add(i) as i64) as i64;
+            *acc.add(5 - i) += round_q30(sum * *win.add(5 - i) as i64) as i64;
+            *acc.add(6 + i) += round_q30(tail * *win.add(6 + i) as i64) as i64;
+            *acc.add(11 - i) += round_q30(tail * *win.add(11 - i) as i64) as i64;
             i += 1;
         }
     }
 }
 
-/// IMDCT short for `nbands` subbands. Mirrors minimp3 L3_imdct_short.
+/// IMDCT of short blocks for `nbands` subbands: the three windows' outputs
+/// sit at offsets 6, 12 and 18 of the block's 36 (ISO 11172-3
+/// §2.4.3.4.10.2), the first 18 joining the stored tail.
 fn l3_imdct_short(grbuf: *mut i32, overlap: *mut i32, nbands: usize) {
     unsafe {
         let mut gr = grbuf;
         let mut ov = overlap;
         let mut j: usize = 0;
         while j < nbands {
-            let mut tmp = [0i32; 18];
+            let mut acc = [0i64; 36];
+            l3_imdct12(gr, acc.as_mut_ptr().add(6));
+            l3_imdct12(gr.add(1), acc.as_mut_ptr().add(12));
+            l3_imdct12(gr.add(2), acc.as_mut_ptr().add(18));
             let mut i: usize = 0;
             while i < 18 {
-                *tmp.as_mut_ptr().add(i) = *gr.add(i);
+                *gr.add(i) = add_tail(*ov.add(i), *acc.as_ptr().add(i));
+                // A tail sample is at most two windowed outputs, each within
+                // the bounds of Section 5.
+                *ov.add(i) = *acc.as_ptr().add(18 + i) as i32;
                 i += 1;
             }
-            // First 6 dst samples are taken from previous granule's overlap[0..5]
-            i = 0;
-            while i < 6 {
-                *gr.add(i) = *ov.add(i);
-                i += 1;
-            }
-            // Three short windows chain through inter-window overlap (ov[6..8]).
-            l3_imdct12(tmp.as_ptr(), gr.add(6), ov.add(6));
-            l3_imdct12(tmp.as_ptr().add(1), gr.add(12), ov.add(6));
-            l3_imdct12(tmp.as_ptr().add(2), ov, ov.add(6));
             gr = gr.add(18);
-            ov = ov.add(9);
+            ov = ov.add(18);
             j += 1;
         }
     }
 }
 
-/// Apply IMDCT to one granule (mirrors minimp3 L3_imdct_gr). Long bands first,
-/// then short for short/mixed.
+/// Apply IMDCT to one granule. Long bands first (a mixed block's, with the
+/// normal window), then the rest by block type.
 fn process_imdct(freq: *mut i32, overlap: *mut i32, block_type: u8, n_long_bands: usize) {
     unsafe {
         if n_long_bands > 0 {
-            l3_imdct36(freq, overlap, MDCT_WIN_LONG.as_ptr(), n_long_bands);
+            l3_imdct36(freq, overlap, long_window(0), n_long_bands);
         }
         let remaining = SUBBANDS - n_long_bands;
         if remaining == 0 {
             return;
         }
         let gr2 = freq.add(18 * n_long_bands);
-        let ov2 = overlap.add(9 * n_long_bands);
+        let ov2 = overlap.add(18 * n_long_bands);
         if block_type == 2 {
             l3_imdct_short(gr2, ov2, remaining);
-        } else if block_type == 3 {
-            l3_imdct36(gr2, ov2, MDCT_WIN_STOP.as_ptr(), remaining);
         } else {
-            // block_type 0 or 1 (start). Both use the long window.
-            l3_imdct36(gr2, ov2, MDCT_WIN_LONG.as_ptr(), remaining);
+            l3_imdct36(gr2, ov2, long_window(block_type), remaining);
         }
     }
 }
@@ -1795,6 +2065,11 @@ pub struct Mp3State {
     pending_out: u16,
     pending_offset: u16,
     io_buf: [u8; IO_BUF_SIZE],
+    /// Bytes of `io_buf` read but not yet used: `[io_off, io_len)`. A read
+    /// while syncing can run past the frame it finds (any frame shorter than
+    /// `IO_BUF_SIZE`), and those bytes are the next frame's start.
+    io_off: u16,
+    io_len: u16,
     io_buf_out: [u8; IO_BUF_SIZE],
 
     // Frame accumulation
@@ -1808,6 +2083,9 @@ pub struct Mp3State {
     channel_mode: u8,
     mode_extension: u8,
     has_crc: u8,
+    /// The current frame is MPEG-2 or MPEG-2.5 (lower sampling
+    /// frequencies): one granule, LSF side information and scalefactors.
+    lsf: u8,
 
     // State machine
     phase: Mp3Phase,
@@ -1822,7 +2100,7 @@ pub struct Mp3State {
     gi_part2_3_length: [u16; 4],
     gi_big_values: [u16; 4],
     gi_global_gain: [u8; 4],
-    gi_scalefac_compress: [u8; 4],
+    gi_scalefac_compress: [u16; 4],
     gi_window_switching: [u8; 4],
     gi_block_type: [u8; 4],
     gi_mixed_block: [u8; 4],
@@ -1836,6 +2114,9 @@ pub struct Mp3State {
 
     // Scalefactors: [2 granules][2 channels][39 bands] flattened = 156
     scalefactors: [u8; 156],
+    /// LSF intensity stereo: the slen each right-channel scalefactor slot
+    /// was read with, whose largest value marks an illegal position.
+    is_slen: [u8; 39],
 
     // Huffman decoded integer values (per granule/channel, reused)
     huff_values: [i32; 576],
@@ -1844,8 +2125,8 @@ pub struct Mp3State {
     // (sample format, Section 5)
     freq_lines: [i32; 1152],
 
-    // IMDCT overlap buffer: [2 channels][32 subbands × 9] = [2][288] = 576 samples
-    overlap: [i32; 576],
+    // IMDCT overlap: each subband's windowed tail, [2 channels][32 × 18]
+    overlap: [i32; 1152],
 
     // Synthesis QMF history (shared across channels in mp3d_synth interleave)
     qmf_state: [i32; 960],
@@ -1995,7 +2276,13 @@ fn decode_frame(s: &mut Mp3State) -> i32 {
         let frame_len = s.frame_pos;
 
         let data_start = 4 + if s.has_crc != 0 { 2usize } else { 0 };
-        let side_info_size = if s.channels == 1 { 17usize } else { 32 };
+        let lsf = s.lsf != 0;
+        let side_info_size = match (lsf, s.channels == 1) {
+            (false, true) => 17usize,
+            (false, false) => 32,
+            (true, true) => 9,
+            (true, false) => 17,
+        };
 
         if frame_len < data_start + side_info_size {
             return -6;
@@ -2023,8 +2310,9 @@ fn decode_frame(s: &mut Mp3State) -> i32 {
         s.main_data_bit_pos = (main_data_start * 8) as u16;
 
         let num_channels = s.channels as usize;
-        let num_granules: usize = 2;
-        let ms_stereo = s.channel_mode == 1 && (s.mode_extension & 0x02) != 0;
+        let num_granules: usize = if lsf { 1 } else { 2 };
+        let ms_stereo = num_channels == 2 && s.channel_mode == 1 && (s.mode_extension & 0x02) != 0;
+        let i_stereo = num_channels == 2 && s.channel_mode == 1 && (s.mode_extension & 0x01) != 0;
 
         let mut gr: usize = 0;
         while gr < num_granules {
@@ -2098,15 +2386,27 @@ fn decode_frame(s: &mut Mp3State) -> i32 {
                 ch += 1;
             }
 
-            // Joint stereo: MS first, then intensity (if needed). For cmajor.mp3
-            // there's no intensity-stereo content; we leave the placeholder.
-            if num_channels == 2 && s.channel_mode == 1 {
-                if (s.mode_extension & 0x02) != 0 {
-                    process_ms_stereo(s.freq_lines.as_mut_ptr());
-                }
-                // Intensity stereo NYI (lame/most encoders use MS for non-extreme
-                // content; cmajor.mp3 uses MS). If a stream needs IS, this is the
-                // hook point.
+            // Joint stereo. `huff_values` still holds the right channel's
+            // quantised lines, which say where its intensity region starts.
+            if i_stereo {
+                let idx_r = gi_idx(gr, 1);
+                process_intensity_stereo(
+                    s.freq_lines.as_mut_ptr(),
+                    s.huff_values.as_ptr(),
+                    s.scalefactors.as_ptr().add(sf_idx(gr, 1, 0)),
+                    s.is_slen.as_ptr(),
+                    *s.gi_block_type.as_ptr().add(idx_r),
+                    *s.gi_mixed_block.as_ptr().add(idx_r) != 0,
+                    s.sample_rate,
+                    ms_stereo,
+                    if lsf {
+                        Some((*s.gi_scalefac_compress.as_ptr().add(idx_r) & 1) as u32)
+                    } else {
+                        None
+                    },
+                );
+            } else if ms_stereo {
+                process_ms_stereo(s.freq_lines.as_mut_ptr());
             }
 
             // Antialias + reorder + IMDCT + change_sign per channel
@@ -2140,11 +2440,9 @@ fn decode_frame(s: &mut Mp3State) -> i32 {
                 // the appropriate window. Treating bt != 2 as "n_long_bands=32"
                 // would wrongly force LONG window for STOP blocks.
                 let n_long_bands: usize = if bt == 2 && mb {
-                    if s.sample_rate == 32000 {
-                        4
-                    } else {
-                        2
-                    }
+                    // The long part ends at line 36 (2 subbands), or 72 at
+                    // 8 kHz (4).
+                    *get_sfb_table(s.sample_rate).add(mixed_long_sfbs(lsf)) / 18
                 } else {
                     0
                 };
@@ -2167,7 +2465,9 @@ fn decode_frame(s: &mut Mp3State) -> i32 {
 
                 // Reorder short-block portion (window-interleave).
                 if bt == 2 {
-                    let widths_ptr = get_sfb_short_widths(s.sample_rate);
+                    // A mixed block's short part starts at short band 3.
+                    let widths_ptr =
+                        get_sfb_short_widths(s.sample_rate).add(if mb { 3 } else { 0 });
                     let scratch = s.huff_values.as_mut_ptr();
                     let short_start = fl.add(n_long_bands * 18);
                     let nbands_short = 32 - n_long_bands;
@@ -2202,7 +2502,7 @@ fn decode_frame(s: &mut Mp3State) -> i32 {
                 }
 
                 // IMDCT (handles long+short split internally based on n_long_bands).
-                process_imdct(fl, s.overlap.as_mut_ptr().add(ch * 288), bt, n_long_bands);
+                process_imdct(fl, s.overlap.as_mut_ptr().add(ch * 576), bt, n_long_bands);
 
                 // L3_change_sign: required for polyphase synthesis.
                 l3_change_sign(fl);
@@ -2321,8 +2621,9 @@ fn decode_frame(s: &mut Mp3State) -> i32 {
         }
 
         // Mono → stereo expansion (interleave)
+        let samples = num_granules * GRANULE_SAMPLES;
         if num_channels == 1 {
-            let mut i: usize = SAMPLES_PER_FRAME;
+            let mut i: usize = samples;
             while i > 0 {
                 i -= 1;
                 let mono = *s.out_buf.as_ptr().add(i);
@@ -2332,7 +2633,7 @@ fn decode_frame(s: &mut Mp3State) -> i32 {
             }
         }
 
-        (SAMPLES_PER_FRAME * 2) as i32
+        (samples * 2) as i32
     }
 }
 
@@ -2341,13 +2642,24 @@ fn parse_side_info(s: &mut Mp3State, data: *const u8, len: usize) -> i32 {
         let mut reader = br_new(data, len);
         let num_channels = s.channels as usize;
 
-        let mdb = br_read_bits(&mut reader, 9);
+        let lsf = s.lsf != 0;
+        // ISO 13818-3 §2.4.1.7: LSF side information has an 8-bit
+        // main_data_begin, 1 or 2 private bits, no scfsi, one granule, a
+        // 9-bit scalefac_compress and no preflag (it follows from
+        // scalefac_compress).
+        let mdb = br_read_bits(&mut reader, if lsf { 8 } else { 9 });
         if mdb < 0 {
             return -6;
         }
         s.si_main_data_begin = mdb as u16;
 
-        if num_channels == 1 {
+        if lsf {
+            let pb = br_read_bits(&mut reader, num_channels as u8);
+            if pb < 0 {
+                return -6;
+            }
+            s.si_private_bits = pb as u8;
+        } else if num_channels == 1 {
             let pb = br_read_bits(&mut reader, 5);
             if pb < 0 {
                 return -6;
@@ -2362,7 +2674,7 @@ fn parse_side_info(s: &mut Mp3State, data: *const u8, len: usize) -> i32 {
         }
 
         let mut ch: usize = 0;
-        while ch < num_channels {
+        while ch < num_channels && !lsf {
             let mut band: usize = 0;
             while band < 4 {
                 let bit = br_read_bit(&mut reader);
@@ -2375,8 +2687,9 @@ fn parse_side_info(s: &mut Mp3State, data: *const u8, len: usize) -> i32 {
             ch += 1;
         }
 
+        let num_granules: usize = if lsf { 1 } else { 2 };
         let mut gr: usize = 0;
-        while gr < 2 {
+        while gr < num_granules {
             ch = 0;
             while ch < num_channels {
                 let idx = gi_idx(gr, ch);
@@ -2399,11 +2712,11 @@ fn parse_side_info(s: &mut Mp3State, data: *const u8, len: usize) -> i32 {
                 }
                 *s.gi_global_gain.as_mut_ptr().add(idx) = v as u8;
 
-                let v = br_read_bits(&mut reader, 4);
+                let v = br_read_bits(&mut reader, if lsf { 9 } else { 4 });
                 if v < 0 {
                     return -6;
                 }
-                *s.gi_scalefac_compress.as_mut_ptr().add(idx) = v as u8;
+                *s.gi_scalefac_compress.as_mut_ptr().add(idx) = v as u16;
 
                 let v = br_read_bit(&mut reader);
                 if v < 0 {
@@ -2490,7 +2803,8 @@ fn parse_side_info(s: &mut Mp3State, data: *const u8, len: usize) -> i32 {
                     *s.gi_region1_count.as_mut_ptr().add(idx) = r1 as u8;
                 }
 
-                let pf = br_read_bit(&mut reader);
+                // LSF: decode_scalefactors sets preflag from scalefac_compress.
+                let pf = if lsf { 0 } else { br_read_bit(&mut reader) };
                 if pf < 0 {
                     return -6;
                 }
@@ -2609,7 +2923,6 @@ fn decode_granule_channel(s: &mut Mp3State, gr: usize, ch: usize, ms_stereo: boo
                 huff_bits,
                 s.huff_values.as_mut_ptr(),
                 *s.gi_block_type.as_ptr().add(idx),
-                *s.gi_mixed_block.as_ptr().add(idx) != 0,
                 s.sample_rate,
             );
             if ret < 0 {
@@ -2629,6 +2942,7 @@ fn decode_granule_channel(s: &mut Mp3State, gr: usize, ch: usize, ms_stereo: boo
             *s.gi_preflag.as_ptr().add(idx) != 0,
             s.sample_rate,
             ms_stereo,
+            s.lsf != 0,
         );
 
         s.main_data_bit_pos += *s.gi_part2_3_length.as_ptr().add(idx);
@@ -2653,6 +2967,10 @@ fn decode_scalefactors(
             if ret < 0 {
                 return -6;
             }
+        }
+
+        if s.lsf != 0 {
+            return decode_scalefactors_lsf(s, gr, ch, &mut reader);
         }
 
         let sfc = *s.gi_scalefac_compress.as_ptr().add(idx) as usize;
@@ -2795,6 +3113,113 @@ fn decode_scalefactors(
     }
 }
 
+/// LSF scalefactors (ISO 13818-3 §2.4.3.2): scalefac_compress selects four
+/// slen values and a row of `NR_OF_SFB`; the scalefactors are read in slot
+/// order, partition by partition, each with its partition's slen (none when
+/// it is 0). The right channel of an intensity-stereo frame reads
+/// scalefac_compress / 2 against the second three rows, and its slen per
+/// slot is kept for the illegal-position test. Returns the bits read.
+fn decode_scalefactors_lsf(s: &mut Mp3State, gr: usize, ch: usize, reader: &mut BitReader) -> i32 {
+    unsafe {
+        let idx = gi_idx(gr, ch);
+        let sfc = *s.gi_scalefac_compress.as_ptr().add(idx) as u32;
+        let block_type = *s.gi_block_type.as_ptr().add(idx);
+        let mixed = *s.gi_mixed_block.as_ptr().add(idx) != 0;
+        let is_right = ch == 1 && s.channel_mode == 1 && (s.mode_extension & 0x01) != 0;
+
+        let mut slen = [0u8; 4];
+        let row: usize;
+        let mut preflag = 0u8;
+        if is_right {
+            let isc = sfc >> 1;
+            if isc < 180 {
+                slen[0] = (isc / 36) as u8;
+                slen[1] = ((isc % 36) / 6) as u8;
+                slen[2] = ((isc % 36) % 6) as u8;
+                row = 3;
+            } else if isc < 244 {
+                let v = isc - 180;
+                slen[0] = ((v & 63) >> 4) as u8;
+                slen[1] = ((v & 15) >> 2) as u8;
+                slen[2] = (v & 3) as u8;
+                row = 4;
+            } else {
+                let v = isc - 244;
+                slen[0] = (v / 3) as u8;
+                slen[1] = (v % 3) as u8;
+                row = 5;
+            }
+        } else if sfc < 400 {
+            slen[0] = ((sfc >> 4) / 5) as u8;
+            slen[1] = ((sfc >> 4) % 5) as u8;
+            slen[2] = ((sfc & 15) >> 2) as u8;
+            slen[3] = (sfc & 3) as u8;
+            row = 0;
+        } else if sfc < 500 {
+            let v = sfc - 400;
+            slen[0] = ((v >> 2) / 5) as u8;
+            slen[1] = ((v >> 2) % 5) as u8;
+            slen[2] = (v & 3) as u8;
+            row = 1;
+        } else {
+            let v = sfc - 500;
+            slen[0] = (v / 3) as u8;
+            slen[1] = (v % 3) as u8;
+            preflag = 1;
+            row = 2;
+        }
+        *s.gi_preflag.as_mut_ptr().add(idx) = preflag;
+
+        let column = if block_type == 2 {
+            if mixed {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        let counts = NR_OF_SFB.as_ptr().add(row);
+        let counts = (*counts).as_ptr().add(column);
+
+        let sf_base = sf_idx(gr, ch, 0);
+        let mut z: usize = 0;
+        while z < 39 {
+            *s.scalefactors.as_mut_ptr().add(sf_base + z) = 0;
+            if is_right {
+                *s.is_slen.as_mut_ptr().add(z) = 0;
+            }
+            z += 1;
+        }
+
+        let mut slot: usize = 0;
+        let mut bits_read: usize = 0;
+        let mut part: usize = 0;
+        while part < 4 {
+            let n = (*counts)[part] as usize;
+            let bits = slen[part];
+            let mut i: usize = 0;
+            while i < n && slot < 39 {
+                if bits > 0 {
+                    let v = br_read_bits(reader, bits);
+                    if v < 0 {
+                        return -6;
+                    }
+                    *s.scalefactors.as_mut_ptr().add(sf_base + slot) = v as u8;
+                    bits_read += bits as usize;
+                }
+                if is_right {
+                    *s.is_slen.as_mut_ptr().add(slot) = bits;
+                }
+                slot += 1;
+                i += 1;
+            }
+            part += 1;
+        }
+        bits_read as i32
+    }
+}
+
 // ============================================================================
 // Section 15: Codec API
 // ============================================================================
@@ -2817,8 +3242,11 @@ pub unsafe fn mp3_init(
     s.channel_mode = 0;
     s.mode_extension = 0;
     s.has_crc = 0;
+    s.lsf = 0;
     s.phase = Mp3Phase::Sync;
     s.id3_skip = 0;
+    s.io_off = 0;
+    s.io_len = 0;
     s.out_pos = 0;
     s.out_len = 0;
     s.frame_count = 0;
@@ -2834,7 +3262,7 @@ pub unsafe fn mp3_init(
         i += 1;
     }
     i = 0;
-    while i < 576 {
+    while i < 1152 {
         *s.overlap.as_mut_ptr().add(i) = 0;
         i += 1;
     }
@@ -2879,13 +3307,17 @@ pub unsafe fn mp3_feed_detect(s: &mut Mp3State, buf: *const u8, len: usize) {
         let mut me: u8 = 0;
         let mut hc: u8 = 0;
         let mut fs: usize = 0;
-        let ret = parse_header(buf, &mut sr, &mut ch, &mut cm, &mut me, &mut hc, &mut fs);
+        let mut lsf: u8 = 0;
+        let ret = parse_header(
+            buf, &mut sr, &mut ch, &mut cm, &mut me, &mut hc, &mut fs, &mut lsf,
+        );
         if ret == 0 && fs > 0 && fs <= 1500 {
             s.sample_rate = sr;
             s.channels = ch;
             s.channel_mode = cm;
             s.mode_extension = me;
             s.has_crc = hc;
+            s.lsf = lsf;
             s.frame_size = fs;
             let copy_len = if len > fs { fs } else { len };
             let mut j: usize = 0;
@@ -2955,18 +3387,31 @@ pub unsafe fn mp3_step(s: &mut Mp3State) -> StepReturn {
     }
 
     if s.phase == Mp3Phase::Sync {
-        let in_poll = input.poll(sys, POLL_IN);
-        if in_poll <= 0 || ((in_poll as u32) & POLL_IN) == 0 {
-            return StepReturn::Continue;
+        // Scan what is carried from the last read; read more only when fewer
+        // than a header's bytes are left, keeping them at the front.
+        if s.io_len - s.io_off < 4 {
+            let keep = (s.io_len - s.io_off) as usize;
+            let off = s.io_off as usize;
+            let mut k = 0;
+            while k < keep {
+                *s.io_buf.as_mut_ptr().add(k) = *s.io_buf.as_ptr().add(off + k);
+                k += 1;
+            }
+            s.io_off = 0;
+            s.io_len = keep as u16;
+            let in_poll = input.poll(sys, POLL_IN);
+            if in_poll <= 0 || ((in_poll as u32) & POLL_IN) == 0 {
+                return StepReturn::Continue;
+            }
+            let read = input.read(sys, s.io_buf.as_mut_ptr().add(keep), IO_BUF_SIZE - keep);
+            if read <= 0 {
+                return StepReturn::Continue;
+            }
+            s.io_len += read as u16;
         }
 
-        let read = input.read(sys, s.io_buf.as_mut_ptr(), IO_BUF_SIZE);
-        if read <= 0 {
-            return StepReturn::Continue;
-        }
-
-        let count = read as usize;
-        let mut pos: usize = 0;
+        let count = s.io_len as usize;
+        let mut pos: usize = s.io_off as usize;
         while pos + 3 < count {
             let b0 = *s.io_buf.as_ptr().add(pos);
             let b1 = *s.io_buf.as_ptr().add(pos + 1);
@@ -2977,6 +3422,7 @@ pub unsafe fn mp3_step(s: &mut Mp3State) -> StepReturn {
                 let mut me: u8 = 0;
                 let mut hc: u8 = 0;
                 let mut fs: usize = 0;
+                let mut lsf: u8 = 0;
                 let ret = parse_header(
                     s.io_buf.as_ptr().add(pos),
                     &mut sr,
@@ -2985,6 +3431,7 @@ pub unsafe fn mp3_step(s: &mut Mp3State) -> StepReturn {
                     &mut me,
                     &mut hc,
                     &mut fs,
+                    &mut lsf,
                 );
                 if ret == 0 && fs > 0 && fs <= 1500 {
                     s.sample_rate = sr;
@@ -2992,6 +3439,7 @@ pub unsafe fn mp3_step(s: &mut Mp3State) -> StepReturn {
                     s.channel_mode = cm;
                     s.mode_extension = me;
                     s.has_crc = hc;
+                    s.lsf = lsf;
                     s.frame_size = fs;
 
                     let avail = count - pos;
@@ -3002,6 +3450,7 @@ pub unsafe fn mp3_step(s: &mut Mp3State) -> StepReturn {
                         j += 1;
                     }
                     s.frame_pos = copy_len;
+                    s.io_off = (pos + copy_len) as u16;
 
                     if s.frame_pos >= s.frame_size {
                         s.phase = Mp3Phase::Decode;
@@ -3013,6 +3462,8 @@ pub unsafe fn mp3_step(s: &mut Mp3State) -> StepReturn {
             }
             pos += 1;
         }
+        // No header: keep the last bytes, which may start one.
+        s.io_off = pos as u16;
         return StepReturn::Continue;
     }
 
@@ -3026,6 +3477,25 @@ pub unsafe fn mp3_step(s: &mut Mp3State) -> StepReturn {
         }
 
         let needed = s.frame_size - s.frame_pos;
+        if s.io_off < s.io_len {
+            let n = needed.min((s.io_len - s.io_off) as usize);
+            let off = s.io_off as usize;
+            let mut j: usize = 0;
+            while j < n {
+                if s.frame_pos < 1500 {
+                    *s.frame_buf.as_mut_ptr().add(s.frame_pos) = *s.io_buf.as_ptr().add(off + j);
+                    s.frame_pos += 1;
+                }
+                j += 1;
+            }
+            s.io_off += n as u16;
+            if s.frame_pos >= s.frame_size {
+                s.phase = Mp3Phase::Decode;
+            }
+            return StepReturn::Continue;
+        }
+        s.io_off = 0;
+        s.io_len = 0;
         let max_read = if needed > IO_BUF_SIZE {
             IO_BUF_SIZE
         } else {

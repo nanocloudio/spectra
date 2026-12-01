@@ -14,17 +14,6 @@
 // Allocation goes through `dpb.allocator` (C malloc/free); the caller sets
 // the field before h264bsdInitDpb.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::*;
 
 /* macros to determine picture status. Note that IS_SHORT_TERM macro returns
@@ -676,7 +665,7 @@ pub unsafe fn h264bsdMarkDecRefPic(
     } else {
         /* output pictures if buffer full */
         while dpb.fullness > dpb.dpbSize {
-            i = OutputPicture(dpb);
+            OutputPicture(dpb);
         }
     }
 
@@ -698,9 +687,10 @@ pub unsafe fn h264bsdMarkDecRefPic(
             NULL if invalid index or non-existing picture referred
 ------------------------------------------------------------------------------*/
 pub unsafe fn h264bsdGetRefPicData(dpb: &dpbStorage_t, index: u32) -> *mut u8 {
-    if index > 16 || (*dpb.list.add(index as usize)).is_null() {
-        core::ptr::null_mut()
-    } else if !IS_EXISTING(&**dpb.list.add(index as usize)) {
+    if index > 16
+        || (*dpb.list.add(index as usize)).is_null()
+        || !IS_EXISTING(&**dpb.list.add(index as usize))
+    {
         core::ptr::null_mut()
     } else {
         (**dpb.list.add(index as usize)).data

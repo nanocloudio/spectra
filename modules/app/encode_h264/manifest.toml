@@ -1,0 +1,64 @@
+version = "0.1.0"
+hardware_targets = ["bcm2712", "wasm", "linux"]
+
+# H.264 encoder: VideoRaster frames in, H.264 Constrained Baseline out as the
+# fluxor encoded-media record stream (`abi::contracts::encoded`). Produced
+# under the `h264_enc` clean room (released spec r02,
+# `.context/clean_room/h264_enc/spec/h264_enc_r02_released.md`); the core is
+# `modules/common/h264_enc.rs`. Output is a pure function of the parameters,
+# the frames and the control records: never of how input arrived or how
+# steps were sliced (spec r02 §14, §15.2).
+#
+# No rp2350 build: four 4:2:0 picture slots and an RGBA surface do not fit an
+# MCU, and no MCU workload names a video encoder (rfc_encode E4 target rule).
+
+# in[0]: VideoRaster frames, bands or damage, RGB565 or RGBA8. A whole frame
+# is the encoder's input (spec r02 §3.1).
+[[ports]]
+name = "pixels"
+direction = "input"
+content_type = "VideoRaster"
+buffer_size = 65536
+
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+width = { param = "max_width" }
+height = { param = "max_height" }
+
+# in[1] (optional): positioned control records (spec r02 §12.4: force IDR,
+# set bitrate, set frame rate, horizon). The spec fixes their meaning; their
+# wire form is to be fluxor's `EncodeControl` contract (rfc_encode F6), which
+# does not exist yet, so the port takes the module's interim 16-byte record
+# (`mod.rs`) as an octet stream.
+[[ports]]
+name = "control"
+index = 1
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 4096
+
+# out[0]: H.264, Annex B or length-prefixed with the avcC as `packing` says
+# (a string fact cannot bind a param, so both values are declared), at a
+# 90 kHz clock, one unit per frame cut into `max_payload`-byte fragments at
+# NAL boundaries (spec r02 §4.6).
+[[ports]]
+name = "encoded"
+direction = "output"
+content_type = "VideoEncoded"
+buffer_size = 65536
+
+[ports.facts]
+codec = "h264"
+packing = ["annexb", "length_prefixed"]
+max_payload = { param = "max_payload" }
+
+[[resources]]
+requires_contract = "channel"
+access = "read"
+
+[observability]
+exempt = "encoder module — byte throughput is observed at the sink it feeds"
+
+[publish]
+withheld = "H.264 encoder: built and tested in-tree, not distributed"

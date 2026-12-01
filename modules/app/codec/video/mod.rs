@@ -166,7 +166,7 @@ pub struct MkvH264State {
     // has no timer primitive (dev_millis == 0) pacing disables itself.
     /// ns per Matroska timestamp tick (from TrackInfo).
     ts_scale_ns: u64,
-    pts_ring: [u64; PTS_RING],
+    pts_ring: [i64; PTS_RING],
     pts_head: u8,
     pts_count: u8,
     pace_base_set: u8,
@@ -175,7 +175,7 @@ pub struct MkvH264State {
     /// Wall-clock ms at first emitted frame.
     pace_base_ms: u64,
     /// PTS ms of first emitted frame.
-    pace_base_pts: u64,
+    pace_base_pts: i64,
     pub last_err_len: u8,
     _pad3: [u8; 3],
     pub last_err: [u8; 48],
@@ -294,6 +294,18 @@ pub unsafe fn es_room(s: &MkvH264State, len: usize) -> bool {
     free as usize >= need
 }
 
+/// Nanoseconds per millisecond, the Matroska TimestampScale divisor.
+const MS_PER_NS: core::num::NonZeroU32 = match core::num::NonZeroU32::new(1_000_000) {
+    Some(v) => v,
+    None => unreachable!(),
+};
+
+// The exact tick rescale (D7) lives in `modules/common/ticks.rs`, shared with
+// the `demux` module; re-exported here where `codec` and its tests use it.
+#[path = "../../../common/ticks.rs"]
+mod ticks;
+pub use ticks::mul_div_floor;
+
 /// One `UNIT` fragment. `first` opens the unit at `pts_ms`; `last` closes it;
 /// `truncated` (on a last fragment) discards what of the unit the decoder has
 /// not consumed, so a damaged picture is concealed rather than decoded whole.
@@ -302,7 +314,7 @@ pub unsafe fn es_unit(
     first: bool,
     last: bool,
     truncated: bool,
-    pts_ms: u64,
+    pts_ms: i64,
     data: &[u8],
 ) {
     if s.phase == VPhase::Error {
@@ -312,7 +324,7 @@ pub unsafe fn es_unit(
         s: s as *mut MkvH264State,
     };
     if first {
-        sink.on_frame_begin(pts_ms as i64, false);
+        sink.on_frame_begin(pts_ms, false);
         s.unit_start = s.es_len;
     }
     if truncated {
@@ -388,26 +400,20 @@ impl MkvSink for EsSink {
         s.prefix_have = 0;
         s.nal_remaining = 0;
         // Queue this block's PTS in ms (drop-oldest on overflow —
-        // pacing degrades gracefully, decode is unaffected).
-        let ticks = if timestamp_ticks < 0 {
-            0
-        } else {
-            timestamp_ticks as u64
-        };
+        // pacing degrades gracefully, decode is unaffected). Signed, so
+        // pre-roll (negative) timestamps keep their order.
         let scale = if s.ts_scale_ns == 0 {
             1_000_000
         } else {
             s.ts_scale_ns
         };
         // TimestampScale is 1 ms (1_000_000 ns) in practice — ticks ARE
-        // milliseconds. The general case stays in u32 arithmetic: a
-        // u64 division would pull in __aeabi_uldivmod, which the
-        // 32-bit PIC targets can't link.
-        let pts_ms: u64 = if scale == 1_000_000 {
-            ticks
+        // milliseconds. Otherwise ms = ticks · scale / 10^6, exactly (floor).
+        let pts_ms = if scale == 1_000_000 {
+            timestamp_ticks
         } else {
-            let per_tick_us = ((scale as u32) / 1000).max(1);
-            ((ticks as u32).wrapping_mul(per_tick_us) / 1000) as u64
+            let scale = u32::try_from(scale).unwrap_or(u32::MAX);
+            mul_div_floor(timestamp_ticks, scale, MS_PER_NS)
         };
         if (s.pts_count as usize) == PTS_RING {
             s.pts_head = (s.pts_head + 1) % PTS_RING as u8;
@@ -816,7 +822,8 @@ unsafe fn pace_ok(s: &mut MkvH264State) -> bool {
         s.pace_base_pts = pts;
         return true;
     }
-    now >= s.pace_base_ms + (pts - s.pace_base_pts)
+    // `pts >= pace_base_pts` here, so the difference is non-negative.
+    now >= s.pace_base_ms + pts.wrapping_sub(s.pace_base_pts) as u64
 }
 
 /// Drop the head PTS entry (its picture is being emitted).

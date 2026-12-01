@@ -24,12 +24,6 @@
 //! themselves invented for description — they are not the hardware's or any
 //! driver's identifiers.
 
-#![allow(
-    dead_code,
-    reason = "the full register surface is encoded; the platform driver uses \
-              the subset each decode phase needs"
-)]
-
 use crate::hevc::{Pps, SliceType, Sps};
 
 // ─── Platform constants [r01 §2] ────────────────────────────────────────────

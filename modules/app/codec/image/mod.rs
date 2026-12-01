@@ -4,7 +4,8 @@
 //! One file per format beside this one, each exposing a single
 //! `<fmt>_decode(&mut ImageState) -> bool`: [`bmp`] (no decompression),
 //! [`gif`] (LZW), [`png`] (DEFLATE + filters, via [`deflate`]), [`jpeg`]
-//! (Huffman + IDCT + YCbCr). Everything else — the [`Phase`] machine,
+//! (Huffman + IDCT + YCbCr), [`qoi`] (the clean-room `qoi_dec` core).
+//! Everything else — the [`Phase`] machine,
 //! channel I/O, the encoded accumulator, nearest-neighbour scaling, the
 //! RGB565 output path, and error logging — lives here and is shared.
 //!
@@ -35,6 +36,12 @@ pub mod deflate;
 pub mod gif;
 pub mod jpeg;
 pub mod png;
+pub mod qoi;
+
+/// The QOI decoder core, mounted from `modules/common` like the other shared
+/// cores rather than copied. Clean room, `simple_formats` spec r01 (released).
+#[path = "../../../common/qoi_dec.rs"]
+pub mod qoi_dec;
 
 // ── Format dispatch ───────────────────────────────────────────────────────
 
@@ -45,6 +52,7 @@ pub enum ImageFormat {
     Gif = 1,
     Png = 2,
     Jpeg = 3,
+    Qoi = 4,
 }
 
 // ── Format magics ─────────────────────────────────────────────────────────
@@ -53,6 +61,7 @@ pub const BMP_MAGIC: &[u8; 2] = b"BM";
 pub const GIF_MAGIC: &[u8; 4] = b"GIF8"; // GIF87a / GIF89a
 pub const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 pub const JPEG_MAGIC: &[u8; 3] = b"\xff\xd8\xff"; // SOI (FF D8) + first segment marker (FF xx)
+pub const QOI_MAGIC: &[u8; 4] = &qoi_dec::MAGIC; // "qoif" [spec r01 §6.2]
 
 /// Identify an image format from the first bytes of a stream, or `None`
 /// when this family does not claim them.
@@ -75,6 +84,9 @@ pub fn detect(buf: &[u8]) -> Option<ImageFormat> {
     }
     if buf.len() >= JPEG_MAGIC.len() && &buf[..3] == JPEG_MAGIC.as_slice() {
         return Some(ImageFormat::Jpeg);
+    }
+    if buf.len() >= QOI_MAGIC.len() && &buf[..4] == QOI_MAGIC.as_slice() {
+        return Some(ImageFormat::Qoi);
     }
     None
 }
@@ -140,6 +152,8 @@ pub struct ImageState {
     /// `decode_buffer`.
     pub(super) last_err: [u8; 48],
     quiet_ticks: u32,
+    /// Files decoded and fully drained (the parent's `streams` limit).
+    pub files_done: u32,
 }
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -164,6 +178,7 @@ pub unsafe fn image_init(
     s.pending_pos = 0;
     s.phase = Phase::Ingest;
     s.quiet_ticks = 0;
+    s.files_done = 0;
     // `image_format` is staged by the parent's `init_codec` BEFORE
     // `image_init` is called, so we leave it untouched here.
     dev_log(&*syscalls, 3, b"[dec] image".as_ptr(), 11);
@@ -253,6 +268,7 @@ pub unsafe fn image_step(s: &mut ImageState) -> StepReturn {
             }
             // Fully drained — reset for the next image. Bank's
             // FLUSH on the next file lines this up.
+            s.files_done = s.files_done.saturating_add(1);
             s.pending_pos = 0;
             s.encoded_used = 0;
             s.quiet_ticks = 0;
@@ -504,6 +520,7 @@ unsafe fn decode_buffer(s: &mut ImageState) -> bool {
         ImageFormat::Gif => gif::gif_decode(s),
         ImageFormat::Png => png::png_decode(s),
         ImageFormat::Jpeg => jpeg::jpeg_decode(s),
+        ImageFormat::Qoi => qoi::qoi_decode(s),
     }
 }
 

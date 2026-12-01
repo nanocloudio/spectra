@@ -1,0 +1,131 @@
+version = "0.1.0"
+hardware_targets = ["bcm2712", "wasm", "linux"]
+
+# Audio encoder: AudioSample records in, an audio file out. WAV
+# (`codec = wav`), produced under the `simple_formats` clean room (core
+# `modules/common/wav_enc.rs`), and AAC-LC (`codec = aac`), produced under
+# the `aac_enc` clean room (core `modules/common/aac_enc.rs`, wrapper
+# `aac.rs`), and MPEG-1/2/2.5 Layer III (`codec = mp3`), produced under the
+# `mp3_enc` clean room (core `modules/common/mp3_enc.rs`, wrapper `mp3.rs`),
+# and FLAC (`codec = flac`), produced under the `flac_enc` clean room (core
+# `modules/common/flac_enc.rs`, wrapper `flac.rs`).
+# Output is a pure function of the parameters and the input content: never
+# of record sizes, read sizes or how fast the file is drained (spec r01
+# §1.3).
+#
+# Targets. Every codec is integer-only (MP3 since mp3_enc spec r02: no
+# floating point, no 64-bit division by a variable). The `mp3`, `aac` and
+# `flac` variants are sized for rp2350 below; it joins `hardware_targets`
+# once each codec's worst unit of work is measured there against the step
+# deadline (mp3_enc r05 release condition 1, flac_enc r01 condition C-4).
+
+# Feature-set variants: one per codec, plus the full build. The default
+# (`full`) carries the unsuffixed `encode_audio.fmod`; the others are
+# `encode_audio-<name>.fmod`. A build carries only its codecs' code and
+# state, so a small target loads one codec alone. Every variant accepts the
+# same parameters, so a graph moves between them unchanged; a `codec` the
+# build does not carry fails construction with `E_PARAM`. A YAML selects one
+# with `variant: mp3` on the module entry.
+[[variant]]
+name = "full"
+features = ["wav", "aac", "mp3", "flac"]
+default = true
+
+[[variant]]
+name = "wav"
+features = ["wav"]
+omit_ports = ["encoded"]
+[variant.capacities]
+heap_per_param = { base = 256 }
+
+# AAC (aac_enc spec r03 §14.1, §14.2): the encoder state, plus the full
+# 128 KiB quantiser table on the heap where memory is plentiful; the 32-bit
+# microcontroller build uses the compact table (4 KiB of constants), so its
+# heap is the state alone (`AAC_HEAP_HOST`, `AAC_HEAP_MCU` in `mod.rs`).
+[[variant]]
+name = "aac"
+features = ["aac"]
+[variant.capacities]
+heap_per_param = { base = { default = 188416, thumbv8m = 57344 } }
+
+# MP3 (mp3_enc spec r05 §14.4): the integer encoder's state, about 47 KiB
+# on every ABI (`MP3_HEAP` in `mod.rs`).
+[[variant]]
+name = "mp3"
+features = ["mp3"]
+[variant.capacities]
+heap_per_param = { base = 49152 }
+
+# FLAC (flac_enc spec r01 §13): the encoder state and its buffers at the
+# module's largest configuration (stereo, level 2, a 4608-sample block),
+# the same on every ABI (`FLAC_HEAP` in `mod.rs`). Its `encoded` output
+# waits for a FLAC codec byte in fluxor (spec r01 §2.6), so this build
+# omits it.
+[[variant]]
+name = "flac"
+features = ["flac"]
+omit_ports = ["encoded"]
+[variant.capacities]
+heap_per_param = { base = 155648 }
+
+# in[0]: interleaved s16 stereo frames, with in-band format records naming
+# the sample rate (`abi::contracts::audio_sample`). Read record by record,
+# one 4 KiB staging read at a time, so a microcontroller's ring holds a few
+# reads' lead.
+[[ports]]
+name = "pcm"
+direction = "input"
+content_type = "AudioSample"
+buffer_size = { default = 32768, thumbv8m = 8192 }
+
+# out[0]: the WAV (or RF64) file, the ADTS file for `codec = aac`, or the
+# `.mp3` file (Info frame, then the frames) for `codec = mp3`, or the native
+# FLAC stream (`fLaC`, metadata, frames) for `codec = flac`. The
+# stream ends (the module finishes) once the file is complete and drained.
+# A write is at most one staging buffer (4 KiB) or one frame.
+[[ports]]
+name = "file"
+direction = "output"
+content_type = "OctetStream"
+buffer_size = { default = 65536, thumbv8m = 8192 }
+
+# out[1] (optional): `codec = aac` and `codec = mp3`. The fluxor encoded-media record
+# stream (`abi::contracts::encoded`): STREAM (raw with the 2-byte
+# AudioSpecificConfig, or ADTS framed, per `packing`), one KEY unit per
+# 1024-sample frame at `pts = 1024 (t - 1)` (1024 samples of priming), END.
+# A unit is at most 18 + 7 + 1536 bytes and is never fragmented.
+# `codec = mp3`: STREAM (MP3, framed, no config), one KEY unit per Layer III
+# frame at `pts = spf·k - 1057` (spf 1152 or 576; 1057 samples of
+# priming), END; a unit is at most 18 + 1441 bytes, never fragmented. The
+# `wav` and `flac` variants omit it; `codec = flac` refuses construction
+# with `E_PARAM` while it is wired (no FLAC codec byte yet, flac_enc r01
+# §2.6).
+[[ports]]
+name = "encoded"
+index = 1
+direction = "output"
+content_type = "AudioEncoded"
+buffer_size = { default = 16384, thumbv8m = 4096 }
+
+[ports.facts]
+codec = ["aac", "mp3"]
+packing = ["raw", "framed"]
+
+[[resources]]
+requires_contract = "channel"
+access = "read"
+
+[capacities]
+# The heap: the encoder blocks of the largest codec the build carries (one
+# instance runs one codec; `base`, the `module_facts!` arena, the full
+# build's figure here and each variant's above), plus the hold buffer, one
+# byte per `hold_bytes` (params tag 7). The hold buffer's default is 4 MiB
+# where memory is counted in gigabytes and none on a 32-bit microcontroller,
+# whose whole module budget is smaller than one: a graph there that wants a
+# held header sets `hold_bytes` and pays for it here.
+heap_per_param = { base = { default = 188416, thumbv8m = 155648 }, params = [
+    { tag = 7, default = { default = 4194304, thumbv8m = 0 }, bytes_each = 1 },
+] }
+
+[observability]
+exempt = "encoder module — byte throughput is observed at the sink it feeds"

@@ -1,0 +1,81 @@
+version = "0.1.0"
+hardware_targets = ["bcm2712", "wasm", "linux"]
+
+# Mux: fluxor encoded-media record streams (`abi::contracts::encoded`) in, one
+# per track port, a Matroska or WebM file out. The muxer half of remux
+# (rfc_encode §4.3): media_demux -> mux, no decode. The container logic is the
+# clean-room core `modules/common/mkv_mux.rs` (spec `mkv_mux` r02).
+#
+# A port's TrackNumber is its index + 1 (spec r01 D-1). An unwired input is not
+# a track. Inputs accept any fragment size: units are reassembled in the
+# port's queue (`queue_bytes`), so no `max_payload` is declared.
+#
+# No rp2350 build: the default queues and cluster buffer are megabytes, and no
+# MCU workload names remux (rfc_encode E4 target rule).
+
+# in[0]: video track 1. H.264 and H.265 length-prefixed (avcC / hvcC config)
+# or Annex B (the record built from in-band parameter sets); VP8 raw.
+[[ports]]
+name = "video"
+direction = "input"
+content_type = "VideoEncoded"
+buffer_size = 65536
+
+[ports.facts]
+codec = ["h264", "h265", "vp8"]
+packing = ["raw", "annexb", "length_prefixed"]
+
+# in[1]: audio track 2. AAC raw (AudioSpecificConfig) or ADTS framed, MP3
+# framed, Opus raw (with or without OpusHead), PCMU and PCMA raw. With
+# `container: webm` only VP8 and Opus are muxed; any other codec refuses the
+# whole file.
+[[ports]]
+name = "audio"
+index = 1
+direction = "input"
+content_type = "AudioEncoded"
+buffer_size = 65536
+
+[ports.facts]
+codec = ["aac", "mp3", "opus", "pcmu", "pcma"]
+packing = ["raw", "framed"]
+
+# in[2]: video track 3, as `video`.
+[[ports]]
+name = "video2"
+index = 2
+direction = "input"
+content_type = "VideoEncoded"
+buffer_size = 65536
+
+[ports.facts]
+codec = ["h264", "h265", "vp8"]
+packing = ["raw", "annexb", "length_prefixed"]
+
+# in[3]: audio track 4, as `audio`.
+[[ports]]
+name = "audio2"
+index = 3
+direction = "input"
+content_type = "AudioEncoded"
+buffer_size = 65536
+
+[ports.facts]
+codec = ["aac", "mp3", "opus", "pcmu", "pcma"]
+packing = ["raw", "framed"]
+
+# out[0]: the file, forward only: header once every wired input has stored its
+# first unit or ended, then whole clusters, then the Cues. The module finishes
+# (hanging up this port) once every input has ended and the file is drained.
+[[ports]]
+name = "file"
+direction = "output"
+content_type = "OctetStream"
+buffer_size = 65536
+
+[[resources]]
+requires_contract = "channel"
+access = "read"
+
+[observability]
+exempt = "container stage — throughput is observed at the source or sink it sits between"

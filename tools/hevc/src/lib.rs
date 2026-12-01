@@ -27,3 +27,9 @@ pub mod hevc_phase1;
 pub mod hevc_program;
 #[path = "../../../modules/common/hevc_slice_msg.rs"]
 pub mod hevc_slice_msg;
+
+/// The bare-metal driver's generated clip description, exactly as it embeds
+/// it; `cmdlist` dumps the command list its parameters produce. Mounted by
+/// path rather than `include!`d so its inner doc comments stay legal.
+#[path = "../../../modules/app/hevc_decode/clip.rs"]
+pub mod clip;

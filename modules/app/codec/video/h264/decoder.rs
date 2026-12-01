@@ -17,17 +17,6 @@
 //   present in this translation unit).
 // SEI NAL units are skipped (not decoded), exactly as the C does.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::deblock::*;
 use super::dpb::*;
 use super::parse::*;
@@ -132,7 +121,7 @@ pub unsafe fn h264bsdDecode(
 
     let mut tmp: u32;
     let mut ppsId: u32 = 0;
-    let mut spsId: u32;
+    let spsId: u32;
     let picOrderCnt: i32;
     let mut nalUnit: nalUnit_t = core::mem::zeroed();
     let mut seqParamSet: seqParamSet_t = core::mem::zeroed();
@@ -145,7 +134,7 @@ pub unsafe fn h264bsdDecode(
 
     /* if previous buffer was not finished and same pointer given -> skip NAL
      * unit extraction */
-    if pStorage.prevBufNotFinished != 0 && byteStrm as *const u8 == pStorage.prevBufPointer {
+    if pStorage.prevBufNotFinished != 0 && core::ptr::eq(byteStrm, pStorage.prevBufPointer) {
         strm = core::ptr::read(&pStorage.strm[0]);
         strm.pStrmCurrPos = strm.pStrmBuffStart;
         strm.strmBuffReadBits = 0;
@@ -199,11 +188,11 @@ pub unsafe fn h264bsdDecode(
                     h264bsdInitRefPicList(&mut *dpb);
                 }
                 let currImage: *mut image_t = pStorage.currImage.as_mut_ptr();
-                tmp = h264bsdConceal(pStorage, &mut *currImage, P_SLICE);
+                h264bsdConceal(pStorage, &mut *currImage, P_SLICE);
             } else {
                 let currImage: *mut image_t = pStorage.currImage.as_mut_ptr();
                 let sliceType = pStorage.sliceHeader[0].sliceType;
-                tmp = h264bsdConceal(pStorage, &mut *currImage, sliceType);
+                h264bsdConceal(pStorage, &mut *currImage, sliceType);
             }
 
             picReady = HANTRO_TRUE;
@@ -226,10 +215,9 @@ pub unsafe fn h264bsdDecode(
                     pStorage.allocator.free_ptr(seqParamSet.offsetForRefFrame);
                     seqParamSet.offsetForRefFrame = core::ptr::null_mut();
                     pStorage.allocator.free_ptr(seqParamSet.vuiParameters);
-                    seqParamSet.vuiParameters = core::ptr::null_mut();
                     return H264BSD_ERROR;
                 }
-                tmp = h264bsdStoreSeqParamSet(pStorage, &mut seqParamSet);
+                h264bsdStoreSeqParamSet(pStorage, &mut seqParamSet);
             }
 
             NAL_PIC_PARAM_SET => {
@@ -242,10 +230,9 @@ pub unsafe fn h264bsdDecode(
                     pStorage.allocator.free_ptr(picParamSet.bottomRight);
                     picParamSet.bottomRight = core::ptr::null_mut();
                     pStorage.allocator.free_ptr(picParamSet.sliceGroupId);
-                    picParamSet.sliceGroupId = core::ptr::null_mut();
                     return H264BSD_ERROR;
                 }
-                tmp = h264bsdStorePicParamSet(pStorage, &mut picParamSet);
+                h264bsdStorePicParamSet(pStorage, &mut picParamSet);
             }
 
             /* NAL_CODED_SLICE_IDR falls through to NAL_CODED_SLICE in C */
@@ -262,7 +249,7 @@ pub unsafe fn h264bsdDecode(
                     pStorage.numConcealedMbs = 0;
                     pStorage.currentPicId = picId;
 
-                    tmp = h264bsdCheckPpsId(&mut strm, &mut ppsId);
+                    h264bsdCheckPpsId(&mut strm, &mut ppsId);
                     /* store old activeSpsId and return headers ready
                      * indication if activeSps changes */
                     spsId = pStorage.activeSpsId;
@@ -457,7 +444,7 @@ pub unsafe fn h264bsdDecode(
             if pStorage.prevNalUnit[0].nalRefIdc != 0 {
                 let mark: *mut decRefPicMarking_t = &mut pStorage.sliceHeader[0].decRefPicMarking;
                 let dpb: *mut dpbStorage_t = pStorage.dpb.as_mut_ptr();
-                tmp = h264bsdMarkDecRefPic(
+                h264bsdMarkDecRefPic(
                     &mut *dpb,
                     mark,
                     currImage,
@@ -472,7 +459,7 @@ pub unsafe fn h264bsdDecode(
              * reordering */
             else {
                 let dpb: *mut dpbStorage_t = pStorage.dpb.as_mut_ptr();
-                tmp = h264bsdMarkDecRefPic(
+                h264bsdMarkDecRefPic(
                     &mut *dpb,
                     core::ptr::null_mut(),
                     currImage,

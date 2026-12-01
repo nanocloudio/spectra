@@ -14,17 +14,6 @@
 // h264bsdIntra4x4Prediction / h264bsdIntraChromaPrediction (OMXDL build
 // only) and get_h264bsdClip() (JS-wrapper helper, dead in this build).
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::macroblock::*;
 use super::neighbour::*;
 use super::reconstruct::*;

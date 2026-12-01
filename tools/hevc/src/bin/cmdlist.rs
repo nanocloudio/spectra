@@ -19,14 +19,9 @@
 use spectra_hevc_tools::hevc_bcm2712 as hw;
 use spectra_hevc_tools::hevc_phase1::{assemble_intra, assemble_intra_wpp, Phase1Intra};
 
-// The active clip, exactly as the bare-metal driver embeds it. Mounted by path
-// rather than `include!`d so its inner doc comments stay legal.
-#[allow(
-    dead_code,
-    reason = "the clip carries the full driver constant set; this tool needs only the phase-1 subset"
-)]
-#[path = "../../../../modules/app/hevc_decode/clip.rs"]
-mod clip;
+// The active clip, exactly as the bare-metal driver embeds it (mounted by the
+// tools library, whose pub surface keeps the constants this tool skips live).
+use spectra_hevc_tools::clip;
 
 fn main() {
     let num = |n: usize| -> Option<usize> {

@@ -1,0 +1,44 @@
+version = "0.1.0"
+hardware_targets = ["bcm2712", "wasm", "linux"]
+
+# Image encoder: VideoRaster regions in, an image file out (`container`):
+# PNG and APNG from the `png_enc` clean room (cores `modules/common/
+# {raster_surface,png_enc,zlib_enc}.rs`), BMP, QOI and Y4M from the
+# `simple_formats` clean room (`{bmp_enc,qoi_enc,y4m_enc}.rs`), GIF from the
+# `gif_enc` clean room (`gif_enc.rs`), baseline JPEG from the `jpeg_enc`
+# clean room (`jpeg_enc.rs`). Output is
+# a pure function of the parameters and the frame contents: never of how the
+# regions arrived or how steps were sliced (spec r01 §1.3).
+#
+# No rp2350 build: the default surfaces alone are ~16 MiB, and no MCU
+# workload names an image encoder (rfc_encode E4 target rule).
+
+# in[0]: VideoRaster regions, bands or damage (`input_mode` says which this
+# instance takes). RGB565 and RGBA8.
+[[ports]]
+name = "pixels"
+direction = "input"
+content_type = "VideoRaster"
+buffer_size = 65536
+
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+width = { param = "max_width" }
+height = { param = "max_height" }
+
+# out[0]: the image file. A PNG, APNG, BMP, QOI or JPEG ends (the module finishes)
+# once the file is written and drained; a Y4M stream or a GIF (still or
+# animated) ends with its input.
+[[ports]]
+name = "file"
+direction = "output"
+content_type = "OctetStream"
+buffer_size = 65536
+
+[[resources]]
+requires_contract = "channel"
+access = "read"
+
+[observability]
+exempt = "encoder module — byte throughput is observed at the sink it feeds"

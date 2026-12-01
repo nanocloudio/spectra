@@ -9,17 +9,6 @@
 // Skipped: FLASCC byte-copy branch in h264bsdConceal (non-standard build;
 // plain memcpy path ported). No SEI code in these units.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::dpb::*;
 use super::neighbour::*;
 use super::parse::*;
@@ -209,7 +198,7 @@ pub unsafe fn h264bsdStorePicParamSet(
 ------------------------------------------------------------------------------*/
 pub unsafe fn h264bsdActivateParamSets(pStorage: &mut storage_t, ppsId: u32, isIdr: u32) -> u32 {
     let mut tmp: u32;
-    let mut flag: u32;
+    let flag: u32;
 
     /* check that pps and corresponding sps exist */
     if pStorage.pps[ppsId as usize].is_null()

@@ -17,16 +17,10 @@
 // arrive; only small leaf values (track numbers, codec id/private,
 // timestamps) are accumulated internally in fixed buffers.
 
-#![allow(
-    dead_code,
-    reason = "shared between module and host replica; each build uses a subset"
-)]
-
 // ============================================================================
 // Element IDs (with EBML marker bits, as they appear on the wire)
 // ============================================================================
 
-const ID_EBML: u32 = 0x1A45_DFA3;
 const ID_SEGMENT: u32 = 0x1853_8067;
 const ID_SEEK_HEAD: u32 = 0x114D_9B74;
 const ID_SEEK: u32 = 0x0000_4DBB;
@@ -96,6 +90,12 @@ pub enum VideoCodec {
     H265,
     /// Anything else (surfaced so the caller can report, then ignore).
     Unknown,
+}
+
+/// `codec`'s flag for [`MkvDemux::accept_audio`].
+#[must_use]
+pub const fn audio_bit(codec: AudioCodec) -> u16 {
+    1 << (codec as u16)
 }
 
 /// Audio codecs this demuxer recognises on a track.
@@ -391,6 +391,9 @@ pub struct MkvDemux {
     video_track: u64,
     audio_track: u64,
     audio_reported: bool,
+    /// Audio codecs this caller can take, as `audio_bit` flags: the first
+    /// audio track whose codec is in the set is adopted. All by default.
+    audio_accept: u16,
     /// Whether the block currently streaming belongs to the audio track.
     blk_is_audio: bool,
     /// Lacing type of the current block: 1 = Xiph, 2 = fixed, 3 = EBML.
@@ -460,6 +463,7 @@ impl MkvDemux {
             video_track: 0,
             audio_track: 0,
             audio_reported: false,
+            audio_accept: u16::MAX,
             blk_is_audio: false,
             lace_type: 0,
             lace_count: 0,
@@ -493,7 +497,17 @@ impl MkvDemux {
     }
 
     pub fn reset(&mut self) {
+        let accept = self.audio_accept;
         *self = MkvDemux::new();
+        self.audio_accept = accept;
+    }
+
+    /// Adopt only an audio track whose codec is in `mask` (a union of
+    /// [`audio_bit`]s), so a caller that can carry AAC is not handed a
+    /// leading AC-3 track and nothing else. Set before feeding; kept across
+    /// [`Self::reset`]. The default adopts the first track it can name.
+    pub fn accept_audio(&mut self, mask: u16) {
+        self.audio_accept = mask;
     }
 
     /// Byte offset of the Segment's data, from the start of the file.
@@ -1319,7 +1333,10 @@ impl MkvDemux {
                 && p.codec_id_seen
                 && p.number != 0
             {
-                if let Some(codec) = p.audio_codec {
+                if let Some(codec) = p
+                    .audio_codec
+                    .filter(|&c| self.audio_accept & audio_bit(c) != 0)
+                {
                     self.audio_track = p.number;
                     if !self.audio_reported {
                         self.audio_reported = true;

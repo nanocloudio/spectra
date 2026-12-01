@@ -353,8 +353,11 @@ pub unsafe fn jpeg_decode(s: &mut ImageState) -> bool {
                         if p + 64 > seg.len() {
                             break 'walk false;
                         }
+                        // DQT lists the table in zigzag order (T.81
+                        // B.2.4.1); blocks hold coefficients in natural
+                        // order, so the table is stored that way too.
                         for k in 0..64 {
-                            qt[tq][k] = seg[p + k] as i16;
+                            qt[tq][ZIGZAG[k] as usize] = seg[p + k] as i16;
                         }
                         p += 64;
                     } else if pq == 1 {
@@ -362,7 +365,7 @@ pub unsafe fn jpeg_decode(s: &mut ImageState) -> bool {
                             break 'walk false;
                         }
                         for k in 0..64 {
-                            qt[tq][k] =
+                            qt[tq][ZIGZAG[k] as usize] =
                                 u16::from_be_bytes([seg[p + 2 * k], seg[p + 2 * k + 1]]) as i16;
                         }
                         p += 128;
@@ -1039,7 +1042,11 @@ unsafe fn write_block(plane: *mut u8, plane_w: usize, px: usize, py: usize, bloc
     }
 }
 
-fn idct_row(in_: &[i32], out: &mut [i32]) {
+/// The 8-point inverse DCT butterfly, unshifted: outputs at 2^13·√2 times
+/// T.81's 1-D inverse DCT. The constants are 2^13·cos(kπ/16)/√2 (C4 = 4096),
+/// but the 1-D transform's gain is ½·cos(kπ/16) (½·1/√2 for DC), so each
+/// pass carries an extra √2.
+fn idct_butterfly(in_: &[i32], out: &mut [i32; 8]) {
     const C1: i32 = 5681;
     const C2: i32 = 5352;
     const C3: i32 = 4816;
@@ -1070,18 +1077,36 @@ fn idct_row(in_: &[i32], out: &mut [i32]) {
     let p2 = s1 * C5 - s3 * C1 + s5 * C7 + s7 * C3;
     let p3 = s1 * C7 - s3 * C5 + s5 * C3 - s7 * C1;
 
-    out[0] = (t0 + p0) >> 13;
-    out[1] = (t1 + p1) >> 13;
-    out[2] = (t2 + p2) >> 13;
-    out[3] = (t3 + p3) >> 13;
-    out[4] = (t3 - p3) >> 13;
-    out[5] = (t2 - p2) >> 13;
-    out[6] = (t1 - p1) >> 13;
-    out[7] = (t0 - p0) >> 13;
+    *out = [
+        t0 + p0,
+        t1 + p1,
+        t2 + p2,
+        t3 + p3,
+        t3 - p3,
+        t2 - p2,
+        t1 - p1,
+        t0 - p0,
+    ];
 }
 
+/// The row pass: keeps the extra √2, at about 2^15 at most.
+fn idct_row(in_: &[i32], out: &mut [i32]) {
+    let mut w = [0i32; 8];
+    idct_butterfly(in_, &mut w);
+    for (o, v) in out.iter_mut().zip(w) {
+        *o = v >> 13;
+    }
+}
+
+/// The column pass: takes both passes' √2 off with one more bit of shift,
+/// rounded (sums within 2^30). Before this, every picture decoded at twice
+/// its contrast about mid-grey.
 fn idct_col(in_: &[i32], out: &mut [i32]) {
-    idct_row(in_, out);
+    let mut w = [0i32; 8];
+    idct_butterfly(in_, &mut w);
+    for (o, v) in out.iter_mut().zip(w) {
+        *o = (v + (1 << 13)) >> 14;
+    }
 }
 
 // ── Render: upsample + YCbCr→RGB + scale → s.pending ────────────────────

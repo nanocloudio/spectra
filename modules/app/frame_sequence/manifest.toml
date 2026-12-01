@@ -1,0 +1,47 @@
+version = "0.1.0"
+hardware_targets = ["bcm2712", "wasm", "linux"]
+
+# Frame sequencing: VideoRaster stills in, frames at `fps_num / fps_den` out,
+# each still shown for `duration_ms` (or `frames_per_still` frames). Every
+# still is assembled into a retained surface (`modules/common/
+# raster_surface.rs`), and every output frame is one whole region of it. The
+# stills-into-video stage (`codec` -> `frame_sequence` -> a video encoder,
+# rfc_encode §4.2, §4.3).
+#
+# No rp2350 build: the default surface is ~8 MiB, and no MCU workload names
+# stills into video (rfc_encode E4 target rule).
+
+# in[0]: VideoRaster regions, bands or damage, RGB565 or RGBA8.
+[[ports]]
+name = "pixels"
+direction = "input"
+content_type = "VideoRaster"
+buffer_size = 65536
+
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+width = { param = "max_width" }
+height = { param = "max_height" }
+
+# out[0]: the frames, each one whole region (FLAG_LAST, no damage). The
+# stream ends (the module finishes) once the input has ended and the last
+# still's frames are out.
+[[ports]]
+name = "frames"
+direction = "output"
+content_type = "VideoRaster"
+buffer_size = 65536
+
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["bands"]
+width = { param = "max_width" }
+height = { param = "max_height" }
+
+[[resources]]
+requires_contract = "channel"
+access = "read"
+
+[observability]
+exempt = "raster stage — frame throughput is observed at the encoder it feeds"

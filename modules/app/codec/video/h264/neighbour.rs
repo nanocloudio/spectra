@@ -7,17 +7,6 @@
 //
 // No functions skipped; everything in both translation units is live.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::*;
 
 // ============================================================================
@@ -562,7 +551,7 @@ unsafe fn DecodeInterleavedMap(
             i = i.wrapping_add(*runLength.add(group as usize));
             group += 1;
         }
-        if !(i < picSize) {
+        if i >= picSize {
             break;
         }
     }

@@ -35,39 +35,23 @@ use fluxor_rt::*;
 // pattern the codec module uses for mkv_demux, and the dependency set the
 // production driver needs. `crate::` paths inside these resolve to this
 // module's root, which is why they cannot be grouped under one `mod`.
-// A core this bring-up driver uses only part of carries an expectation on its
-// mount: the rest of it serves the host tools and the harness, and the
-// expectation fails the build once the driver uses the whole core.
+// Each mount is `pub`: a core this bring-up driver uses only part of also
+// serves the host tools and the harness, and a staticlib keeps its pub items
+// live while the link's section GC drops what the driver never calls.
 #[path = "../../common/bitreader.rs"]
-mod bitreader;
-#[expect(
-    dead_code,
-    reason = "shared core mounted whole; this driver uses a subset"
-)]
+pub mod bitreader;
 #[path = "../../common/hevc.rs"]
-mod hevc;
+pub mod hevc;
 #[path = "../../common/hevc_bcm2712.rs"]
-mod hevc_bcm2712;
-#[expect(
-    dead_code,
-    reason = "shared core mounted whole; this driver uses a subset"
-)]
+pub mod hevc_bcm2712;
 #[path = "../../common/hevc_detile.rs"]
-mod hevc_detile;
-#[expect(
-    dead_code,
-    reason = "shared core mounted whole; this driver uses a subset"
-)]
+pub mod hevc_detile;
 #[path = "../../common/hevc_phase1.rs"]
-mod hevc_phase1;
+pub mod hevc_phase1;
 #[path = "../../common/hevc_program.rs"]
-mod hevc_program;
-#[expect(
-    dead_code,
-    reason = "shared core mounted whole; this driver uses a subset"
-)]
+pub mod hevc_program;
 #[path = "../../common/hevc_slice_msg.rs"]
-mod hevc_slice_msg;
+pub mod hevc_slice_msg;
 
 use hevc_bcm2712 as hw;
 use hevc_detile::{luma_offset_8bit, Surface};
@@ -103,11 +87,8 @@ const HEVC_MAIN_BASE: u64 = 0x10_0080_0000;
 // The derivation is trusted because it reproduces the already-silicon-certified
 // 64x64 constants byte-identically (`--expect-certified`) — agreement with a
 // value proven against an ffmpeg reference decode, not mere self-consistency.
-#[expect(
-    dead_code,
-    reason = "generated clip description, read whole by tools/hevc's cmdlist; the module replays its frames"
-)]
-mod clip;
+// `pub`: tools/hevc's cmdlist reads the clip whole; the module replays its frames.
+pub mod clip;
 
 use clip::{
     COEFF_BYTES, COEFF_STRIDE, CTB_COLS, CTB_LAST_COL, CTB_LAST_ROW, CTB_ROWS, FRAMES, MAX_NAL,
@@ -663,10 +644,6 @@ fn format_result(out: &mut [u8; 256], s: &DecodeState) -> usize {
 }
 
 fluxor_rt::module_facts! { state: DecodeState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

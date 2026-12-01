@@ -1,0 +1,39 @@
+# A Matroska, WebM or MP4 muxer: encoded-media record streams in, one file out.
+#
+# The `muxer` of rfc_encode §4.3: a graph binds `@muxer` to this stack and
+# wires an encoder's or `media_demux`'s
+# `VideoEncoded` / `AudioEncoded` streams to `video`, `audio`, `video2` and
+# `audio2` (track numbers 1–4 in that order; unwired inputs are no track),
+# and `file` to a sink. Every other `mux` parameter keeps its default; a
+# graph needing them declares `mux` itself.
+stack: muxer
+version: 0.1.0
+description: Matroska, WebM or MP4 from encoded-media record streams (Spectra's `mux`).
+
+params:
+  container:
+    type: string
+    default: matroska
+    description: "`matroska`, `webm` (VP8 and Opus only), `mp4` (faststart) or `mp4_fragmented`."
+  cues:
+    type: string
+    default: "on"
+    description: "`on` writes the Cues index after the last cluster; `off` omits it."
+  language:
+    type: string
+    default: und
+    description: An ISO 639-2 code for every track, or one per input in port order, comma-separated.
+
+exports:
+  video: mux.video
+  audio: mux.audio
+  video2: mux.video2
+  audio2: mux.audio2
+  file: mux.file
+
+modules:
+  - name: mux
+    type: mux
+    container: ${param:container}
+    cues: ${param:cues}
+    language: ${param:language}

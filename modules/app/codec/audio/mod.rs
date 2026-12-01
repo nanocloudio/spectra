@@ -5,7 +5,8 @@
 //! families, so the root dispatches to all three the same way.
 //!
 //! One file per format beside this one — [`wav`] (PCM passthrough),
-//! [`mp3`] (a fixed-point port of `minimp3`) — or one directory when a format
+//! [`mp3`] (a fixed-point port of `minimp3`), [`flac`] (framing around the
+//! `flac_dec` core mounted from `modules/common`) — or one directory when a format
 //! needs more than one file, which is [`aac`] — its syntax, tools and
 //! filterbank beside one generated table file. That is the same rule [`super::video`] follows for `h264/`.
 //!
@@ -42,7 +43,7 @@ use super::input;
 )]
 use super::{
     __aeabi_memclr, dev_log, drain_pending, fmt_i16_raw, fmt_u32_raw, p_u32, track_pending,
-    E_AGAIN, POLL_IN, POLL_OUT,
+    POLL_HUP, POLL_IN, POLL_OUT,
 };
 
 // `mp3.rs` is a fixed-point port of CC0 `minimp3`. Its value is being
@@ -87,6 +88,15 @@ pub mod mp3;
 #[cfg(feature = "wav")]
 pub mod wav;
 
+// FLAC: the bit-exact core is shared (`modules/common`, mounted `pub` so the
+// harness and a future encoder's tests reach it); `flac.rs` frames bytes for
+// it and converts its samples.
+#[cfg(feature = "flac")]
+pub mod flac;
+#[cfg(feature = "flac")]
+#[path = "../../../common/flac_dec.rs"]
+pub mod flac_dec;
+
 /// Audio formats this build can decode.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq)]
@@ -94,6 +104,7 @@ pub enum AudioFormat {
     Wav = 0,
     Mp3 = 1,
     Aac = 2,
+    Flac = 3,
 }
 
 /// Identify an audio format from the first bytes of a stream, or `None`
@@ -105,8 +116,13 @@ pub enum AudioFormat {
 /// is why the checks are spelled out rather than table-driven.
 pub fn detect(buf: &[u8]) -> Option<AudioFormat> {
     // RIFF — the WAV container's own magic.
-    if buf.len() >= 4 && &buf[..4] == b"RIFF" {
+    // RF64 (EBU Tech 3306) is WAV past 4 GiB, with the same chunks.
+    if buf.len() >= 4 && (&buf[..4] == b"RIFF" || &buf[..4] == b"RF64") {
         return Some(AudioFormat::Wav);
+    }
+    // The FLAC stream marker (RFC 9639 §6).
+    if buf.len() >= 4 && &buf[..4] == b"fLaC" {
+        return Some(AudioFormat::Flac);
     }
     // ID3v2 tag: an MP3 whose first frame is preceded by metadata.
     if buf.len() >= 3 && &buf[..3] == b"ID3" {

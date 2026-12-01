@@ -27,8 +27,15 @@
     non_snake_case,
     non_camel_case_types,
     non_upper_case_globals,
-    dead_code,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
+    clippy::needless_late_init,
+    clippy::collapsible_if,
+    clippy::collapsible_else_if,
+    clippy::manual_range_contains,
+    reason = "the h264bsd port keeps the reference decoder's C identifiers and C89 \
+              statement shape in every submodule (`mbPartIdx`, `sliceHeader_t`, \
+              block-top declarations assigned later, nested `if`s and `x < lo || x > hi` \
+              range checks as written) so each stage diffs line by line against it; \
+              the submodules inherit this level"
 )]
 
 // ============================================================================

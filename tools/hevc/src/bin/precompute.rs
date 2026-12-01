@@ -340,7 +340,7 @@ fn emit_frame_type() {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "one-shot table-precompute example; the argument list mirrors the decoder call it certifies"
+    reason = "`derive_frame` takes one picture's NAL, type, temporal id and the parameter sets positionally, as the decoder call whose register output it derives does"
 )]
 fn derive_frame(
     nal: &[u8],
@@ -581,7 +581,7 @@ fn ctx_table_index(slice_type: hevc::SliceType, cabac_init: bool) -> u8 {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "one-shot table-precompute example; the argument list mirrors the decoder call it certifies"
+    reason = "`check_certified` compares each certified register value (sequence words, picture, slice, ...) passed positionally against the derived set, one argument per register group"
 )]
 fn check_certified(
     c: &Certified,

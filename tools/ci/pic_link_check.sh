@@ -26,6 +26,10 @@ cd "$(dirname "$0")/../.."
 ROOT="$(pwd)"
 
 TARGET=thumbv8m.main-none-eabi
+
+# Cores left out of this check, each with its reason and the change that ends
+# it. None: every core is integer-only.
+FLOAT_EXEMPT=""
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
@@ -39,6 +43,7 @@ trap 'rm -rf "$OUT"' EXIT
   echo '#![allow(dead_code, clippy::new_without_default)]'
   for f in "$ROOT"/modules/common/*.rs; do
     name="$(basename "$f" .rs)"
+    case " $FLOAT_EXEMPT " in *" $name "*) continue ;; esac
     echo "#[path = \"$f\"]"
     echo "pub mod $name;"
   done
@@ -47,13 +52,20 @@ trap 'rm -rf "$OUT"' EXIT
 rustc --edition 2021 --crate-type rlib --target "$TARGET" \
       -o "$OUT/libspectra_common.rlib" "$OUT/cores.rs"
 
+# 64-bit division, and every soft-float routine: modules are built for the
+# soft-float ABI on rp2350 and link no float library on any 32-bit target
+# (fluxor `module_architecture.md`, "What a module cannot link").
+# One grep, so `grep -q` closing the pipe early cannot trip `pipefail`.
+HELPERS=' U (__aeabi_(uldivmod|ldivmod|[df][a-z0-9]+)|__(add|sub|mul|div|neg|cmp|eq|ne|lt|le|gt|ge|unord|fix|fixuns|float|floatun|extend|trunc|pow)[a-z0-9]*[sdt]f[0-9]?|(sqrt|floor|ceil|pow|exp|log|sin|cos|fma)f?)$'
 if { nm "$OUT/libspectra_common.rlib" 2>/dev/null || true; } \
-    | grep -qE '__aeabi_(uldivmod|ldivmod|d2uiz|d2iz|f2uiz|f2iz)'; then
+    | grep -qE "$HELPERS"; then
   echo "pic_link_check: FAILED — modules/common references a 32-bit helper"
   echo "that does not link on rp2350. Offending symbols:"
   { nm "$OUT/libspectra_common.rlib" 2>/dev/null || true; } \
-    | grep -E '__aeabi_(uldivmod|ldivmod|d2uiz|d2iz|f2uiz|f2iz)' | sort -u
-  echo "Narrow the operands to 32 bits before the operation."
+    | grep -E "$HELPERS" | sort -u
+  echo "Narrow integer operands to 32 bits; replace floating point with"
+  echo "scaled integers."
   exit 1
 fi
-echo "pic_link_check: modules/common is free of unlinkable 32-bit helpers"
+echo "pic_link_check: modules/common is free of unlinkable 32-bit helpers" \
+  "(exempt: ${FLOAT_EXEMPT:-none})"

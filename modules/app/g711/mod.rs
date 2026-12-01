@@ -2,7 +2,9 @@
 //! bridge for a two-party voice path.
 //!
 //! Two independent one-way flows share the module:
-//!   * **encode** — `pcm_in` (stereo 8 kHz PCM) averaged to mono, companded
+//!   * **encode** — `pcm_in` (stereo 8 kHz PCM, read record by record; frames
+//!     an `audio_sample` format record puts at another rate are dropped and
+//!     counted, since G.711 is 8 kHz only) averaged to mono, companded
 //!     under the `codec` parameter's law (µ-law or A-law), and emitted on
 //!     `encoded_out` as the fluxor encoded-media record stream
 //!     (`abi::contracts::encoded`): one `STREAM` naming PCMU or PCMA at 8 kHz,
@@ -94,6 +96,18 @@ struct G711State {
     _pad1: u16,
     /// `pts` of the next unit: samples emitted so far.
     enc_pts: i64,
+    /// The rate the last `pcm_in` format record stated (Hz); `G711_CLOCK`
+    /// until one arrives. Frames at any other rate are dropped.
+    enc_in_rate: u32,
+    /// Format records that named a rate other than 8 kHz, and malformed
+    /// 6-byte records. Counted, never silent.
+    enc_refused: u32,
+    /// Frames dropped because their rate was not 8 kHz.
+    enc_dropped: u32,
+    /// The head of `pcm_in` is the rest of a sample record already begun, so
+    /// its length says nothing about its kind.
+    enc_mid_record: u8,
+    _pad4: [u8; 3],
 
     // ── decode ──
     /// The open input stream is G.711 at 8 kHz mono.
@@ -138,6 +152,10 @@ impl G711State {
         self.enc_pending_out = 0;
         self.enc_pending_offset = 0;
         self.enc_pts = 0;
+        self.enc_in_rate = G711_CLOCK;
+        self.enc_refused = 0;
+        self.enc_dropped = 0;
+        self.enc_mid_record = 0;
         self.dec_stream_ok = 0;
         self.dec_codec = enc::CODEC_PCMU;
         self.dec_carry_len = 0;
@@ -204,37 +222,7 @@ unsafe fn step_encode(s: &mut G711State) {
     if in_poll <= 0 || (in_poll as u32) & POLL_IN == 0 {
         return;
     }
-    // Read no more whole frames than complete the current unit, so a unit is
-    // emitted the step it fills and nothing is left over to stage.
-    let need = s.unit_samples() - s.enc_unit_len as usize;
-    let carry = s.enc_carry_len as usize;
-    let want = (need * 4).min(ENC_IN_BUF) - carry.min(need * 4);
-    // A stereo PCM frame is 4 bytes, but `channel_read` is a byte-stream read:
-    // any 1–3 byte tail is CARRIED, never dropped — dropping it would shift
-    // every later frame, swapping L/R, silently and permanently.
-    let read = (sys.channel_read)(s.pcm_in, s.enc_in_buf.as_mut_ptr().add(carry), want);
-    if read <= 0 {
-        return;
-    }
-    let have = carry + read as usize;
-    let frames = have / 4;
-    for i in 0..frames {
-        let off = i * 4;
-        let left = i16::from_le_bytes([s.enc_in_buf[off], s.enc_in_buf[off + 1]]);
-        let right = i16::from_le_bytes([s.enc_in_buf[off + 2], s.enc_in_buf[off + 3]]);
-        let mono = ((left as i32 + right as i32) / 2) as i16;
-        s.enc_unit[s.enc_unit_len as usize + i] = if s.codec == enc::CODEC_PCMA {
-            g711::alaw_encode(mono)
-        } else {
-            g711::ulaw_encode(mono)
-        };
-    }
-    let tail = have % 4;
-    for i in 0..tail {
-        s.enc_in_buf[i] = s.enc_in_buf[frames * 4 + i];
-    }
-    s.enc_carry_len = tail as u8;
-    s.enc_unit_len += frames as u16;
+    read_pcm_in(s);
     if (s.enc_unit_len as usize) < s.unit_samples() {
         return;
     }
@@ -270,6 +258,111 @@ unsafe fn step_encode(s: &mut G711State) {
         &mut s.enc_pending_out,
         &mut s.enc_pending_offset,
     );
+}
+
+/// Read `pcm_in` record by record (`abi::contracts::audio_sample`) until the
+/// current unit is full or the input is empty, so a read never runs past a
+/// sample record into a format record.
+///
+/// A format record states the rate of the frames after it. G.711 runs at
+/// 8 kHz only and `g711` does not resample, so frames that follow a record
+/// naming any other rate are dropped and counted until a record names 8 kHz
+/// again — encoding them would play back slowed and mis-stamped.
+unsafe fn read_pcm_in(s: &mut G711State) {
+    use abi::contracts::audio_sample::format;
+    let sys = &*s.syscalls;
+    loop {
+        let rec = dev_channel_record_len(sys, s.pcm_in);
+        if rec <= 0 {
+            return;
+        }
+        let rec = rec as usize;
+        if s.enc_mid_record == 0 && rec == format::LEN {
+            take_format(s);
+            continue;
+        }
+        let rate_ok = s.enc_in_rate == G711_CLOCK;
+        // Read no more whole frames than complete the current unit, so a unit
+        // is emitted the step it fills and nothing is left over to stage.
+        let need = s.unit_samples() - s.enc_unit_len as usize;
+        let carry = s.enc_carry_len as usize;
+        let want = if rate_ok {
+            (need * 4).min(ENC_IN_BUF) - carry.min(need * 4)
+        } else {
+            ENC_IN_BUF - carry
+        };
+        // A sample record is whole 4-byte frames, but a write over 65535
+        // bytes lands as several records and `channel_read` is a byte-stream
+        // read within one: any 1–3 byte tail is CARRIED, never dropped —
+        // dropping it would shift every later frame, swapping L/R, silently
+        // and permanently.
+        let read = (sys.channel_read)(
+            s.pcm_in,
+            s.enc_in_buf.as_mut_ptr().add(carry),
+            want.min(rec),
+        );
+        if read <= 0 {
+            return;
+        }
+        let read = read as usize;
+        s.enc_mid_record = u8::from(read < rec);
+        let have = carry + read;
+        let frames = have / 4;
+        if rate_ok {
+            for i in 0..frames {
+                let off = i * 4;
+                let left = i16::from_le_bytes([s.enc_in_buf[off], s.enc_in_buf[off + 1]]);
+                let right = i16::from_le_bytes([s.enc_in_buf[off + 2], s.enc_in_buf[off + 3]]);
+                let mono = ((left as i32 + right as i32) / 2) as i16;
+                s.enc_unit[s.enc_unit_len as usize + i] = if s.codec == enc::CODEC_PCMA {
+                    g711::alaw_encode(mono)
+                } else {
+                    g711::ulaw_encode(mono)
+                };
+            }
+            s.enc_unit_len += frames as u16;
+        } else {
+            s.enc_dropped = s.enc_dropped.wrapping_add(frames as u32);
+        }
+        let tail = have % 4;
+        for i in 0..tail {
+            s.enc_in_buf[i] = s.enc_in_buf[frames * 4 + i];
+        }
+        s.enc_carry_len = tail as u8;
+        if s.enc_unit_len as usize >= s.unit_samples() {
+            return;
+        }
+    }
+}
+
+/// Take the format record at the head of `pcm_in` (the caller has seen a
+/// whole record of `format::LEN` bytes there) and apply the rate it states.
+unsafe fn take_format(s: &mut G711State) {
+    use abi::contracts::audio_sample::format;
+    let sys = &*s.syscalls;
+    let mut rec = [0u8; format::LEN];
+    if (sys.channel_read)(s.pcm_in, rec.as_mut_ptr(), format::LEN) != format::LEN as i32 {
+        return;
+    }
+    // A partial frame cannot continue across a format record: the producer
+    // broke the frame contract, so the fragment is dropped, not spliced.
+    s.enc_carry_len = 0;
+    let rate = format::parse(&rec);
+    if rate == Some(G711_CLOCK) {
+        s.enc_in_rate = G711_CLOCK;
+        return;
+    }
+    s.enc_refused = s.enc_refused.wrapping_add(1);
+    let m: &[u8] = match rate {
+        Some(r) => {
+            s.enc_in_rate = r;
+            b"[g711] pcm_in rate is not 8000 Hz: dropping frames until it is"
+        }
+        // Six bytes is never a sample record, and this one is no format
+        // record either; the rate in force is unchanged.
+        None => b"[g711] pcm_in: malformed 6-byte record dropped",
+    };
+    dev_log(sys, 1, m.as_ptr(), m.len());
 }
 
 /// decode: `encoded_in` records → linear samples duplicated L=R → `pcm_out`.
@@ -411,10 +504,6 @@ fn reset_decode_stream(s: &mut G711State) {
 }
 
 fluxor_rt::module_facts! { state: G711State }
-
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

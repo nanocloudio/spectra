@@ -1,0 +1,30 @@
+# An audio encoder: AudioSample records in, one file out.
+#
+# The `audio_encoder` of rfc_encode §4.3: `encode_audio`, today a WAV (or
+# RF64) writer. `pcm` takes the decoded stream; `file` is the file. Every
+# other `encode_audio` parameter keeps its default; a graph needing them
+# declares `encode_audio` itself.
+stack: audio_encoder
+version: 0.1.0
+description: WAV or RF64 from AudioSample (Spectra's `encode_audio`).
+
+params:
+  length:
+    type: string
+    default: stream
+    description: "`stream` (unknown sizes, no wait), `hold` (exact sizes, buffered) or `declared`."
+  channels:
+    type: integer
+    default: 2
+    min: 1
+    max: 2
+
+exports:
+  pcm: enc.pcm
+  file: enc.file
+
+modules:
+  - name: enc
+    type: encode_audio
+    length: ${param:length}
+    channels: ${param:channels}

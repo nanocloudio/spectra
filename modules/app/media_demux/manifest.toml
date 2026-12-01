@@ -1,0 +1,51 @@
+version = "0.1.0"
+hardware_targets = ["bcm2712", "wasm", "linux"]
+
+# Media demux: a Matroska or WebM file in, the fluxor encoded-media record stream
+# (`abi::contracts::encoded`) out, one port per track kind. The remux half
+# of convert (rfc_encode §4.3): media_demux -> `@muxer`, no decode. The parser is
+# `modules/common/mkv_demux.rs`, the one `codec` decodes from.
+#
+# No rp2350 build: no MCU workload names remux (rfc_encode E4 target rule).
+
+# in[0]: the file's bytes.
+[[ports]]
+name = "file"
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 65536
+
+# out[0]: the first H.264 or H.265 track, length-prefixed with its avcC or
+# hvcC, at the file's tick clock. Units are cut into `fragment`-byte pieces
+# (4096 by default, matching `codec`'s `video_in`).
+[[ports]]
+name = "video"
+direction = "output"
+content_type = "VideoEncoded"
+buffer_size = 65536
+
+[ports.facts]
+codec = ["h264", "h265"]
+packing = "length_prefixed"
+max_payload = { param = "fragment" }
+
+# out[1]: the first AAC (raw), MP3 (framed) or Opus (raw) track, at its
+# sample rate.
+[[ports]]
+name = "audio"
+index = 1
+direction = "output"
+content_type = "AudioEncoded"
+buffer_size = 65536
+
+[ports.facts]
+codec = ["aac", "mp3", "opus"]
+packing = ["raw", "framed"]
+max_payload = { param = "fragment" }
+
+[[resources]]
+requires_contract = "channel"
+access = "read"
+
+[observability]
+exempt = "container stage — throughput is observed at the decoder or muxer it feeds"

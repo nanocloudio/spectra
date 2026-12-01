@@ -12,17 +12,6 @@
 //   h264bsdProcessChromaDc - inverse transform and inverse scaling for a
 //                            chroma DC coefficients block
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::*;
 
 /* LevelScale function */

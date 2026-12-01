@@ -20,19 +20,15 @@
 /// Mounted by `#[path]` from `modules/common` rather than copied:
 /// Fluxor's WASM video adapter parses the same container and must compile
 /// the same source, not a second copy of it. `#[path]` rather than
-/// `include!` keeps the file byte-identical — it carries its own inner
-/// `#![allow]` attributes, which rustc rejects when macro-spliced into a
-/// `mod` body.
+/// `include!` keeps the file byte-identical and its inner doc comments legal.
+/// `pub`, so the parts of the container surface this codec does not call stay
+/// live in the staticlib (the link's section GC drops them).
 #[allow(
     clippy::new_without_default,
     reason = "`MkvDemux::new()` is a `const fn` with no `Default` counterpart, and adding one would edit a core that the PIC build, the test harness and the driver tools all mount verbatim. The allow sits at each mount so the core stays a clean copy."
 )]
-#[cfg(feature = "host-test")]
 #[path = "../../../common/mkv_demux.rs"]
 pub mod matroska;
-#[cfg(not(feature = "host-test"))]
-#[path = "../../../common/mkv_demux.rs"]
-pub(crate) mod matroska;
 
 /// Containers this build can demux.
 #[repr(u8)]

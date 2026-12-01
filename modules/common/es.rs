@@ -26,12 +26,6 @@
 //! That is what lets the same parser feed a PIC decoder, a host test, and a
 //! browser adapter.
 
-#![allow(
-    dead_code,
-    reason = "the contract is defined in full; each consumer uses a subset, \
-              and a partially-defined boundary is worse than an unused variant"
-)]
-
 /// Which port a track's output eventually reaches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EsKind {

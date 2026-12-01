@@ -8,17 +8,6 @@
 // verbatim, plain-C build paths, ASSERT/DEBUG/EPRINT omitted).
 // ALLOCATE() calls are routed through the `alloc: &Allocator` parameter.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::*;
 
 // ============================================================================
@@ -77,7 +66,7 @@ pub fn h264bsdDecodeNalUnit(pStrmData: &mut strmData_t, pNalUnit: &mut nalUnit_t
         return HANTRO_NOK;
     }
     /* nal_ref_idc shall be zero for these nal_unit_types */
-    else if ((tmp == NAL_SEI)
+    if ((tmp == NAL_SEI)
         || (tmp == NAL_ACCESS_UNIT_DELIMITER)
         || (tmp == NAL_END_OF_SEQUENCE)
         || (tmp == NAL_END_OF_STREAM)
@@ -144,9 +133,9 @@ pub unsafe fn h264bsdDecodeSeqParamSet(
     pSeqParamSet.profileIdc = tmp;
 
     /* constrained_set0_flag */
-    tmp = h264bsdGetBits(pStrmData, 1);
+    h264bsdGetBits(pStrmData, 1);
     /* constrained_set1_flag */
-    tmp = h264bsdGetBits(pStrmData, 1);
+    h264bsdGetBits(pStrmData, 1);
     /* constrained_set2_flag */
     tmp = h264bsdGetBits(pStrmData, 1);
 
@@ -377,7 +366,7 @@ pub unsafe fn h264bsdDecodeSeqParamSet(
         }
     }
 
-    tmp = h264bsdRbspTrailingBits(pStrmData);
+    h264bsdRbspTrailingBits(pStrmData);
 
     /* ignore possible errors in trailing bits of parameters sets */
     HANTRO_OK
@@ -837,7 +826,7 @@ pub unsafe fn h264bsdDecodePicParamSet(
     }
     pPicParamSet.redundantPicCntPresentFlag = if tmp == 1 { HANTRO_TRUE } else { HANTRO_FALSE };
 
-    tmp = h264bsdRbspTrailingBits(pStrmData);
+    h264bsdRbspTrailingBits(pStrmData);
 
     /* ignore possible errors in trailing bits of parameters sets */
     HANTRO_OK
@@ -1300,8 +1289,6 @@ fn DecodeHrdParameters(pStrmData: &mut strmData_t, pHrdParameters: &mut hrdParam
 // ============================================================================
 // h264bsd_byte_stream.c
 // ============================================================================
-
-const BYTE_STREAM_ERROR: u32 = 0xFFFFFFFF;
 
 /*------------------------------------------------------------------------------
 

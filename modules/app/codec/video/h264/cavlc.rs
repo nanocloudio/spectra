@@ -6,17 +6,6 @@
 // DecodeTotalZeros, DecodeRunBefore (file-local) and
 // h264bsdDecodeResidualBlockCavlc (public). Nothing skipped.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::*;
 
 /*------------------------------------------------------------------------------
@@ -439,7 +428,7 @@ fn DecodeLevelPrefix(bits: u32) -> u32 {
 fn DecodeTotalZeros(mut bits: u32, totalCoeff: u32, isChromaDC: u32) -> u32 {
     /* Variables */
 
-    let mut value: u32 = 0x0;
+    let mut value: u32;
 
     /* Code */
 
@@ -531,9 +520,9 @@ fn DecodeRunBefore(bits: u32, zerosLeft: u32) -> u32 {
             } else if bits >= 0x4 {
                 value = 0xc9;
             } else if bits >= 0x2 {
-                value = 0xdA;
+                value = 0xDA;
             } else if bits != 0 {
-                value = 0xeB;
+                value = 0xEB;
             }
             if INFO(value) > zerosLeft {
                 value = 0;

@@ -9,17 +9,6 @@
 // implementation is NEON assembly (dead in the plain build); it is ported
 // here as a plain byte clear of `size` bytes to satisfy the manifest.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::cavlc::*;
 use super::inter::*;
 use super::intra::*;
@@ -775,7 +764,7 @@ pub unsafe fn h264bsdDecodeMacroblock(
 
             /* update qpY */
             if pMbLayer.mbQpDelta != 0 {
-                *qpY = *qpY + pMbLayer.mbQpDelta;
+                *qpY += pMbLayer.mbQpDelta;
                 if *qpY < 0 {
                     *qpY += 52;
                 } else if *qpY >= 52 {

@@ -60,12 +60,33 @@ declares no arena. Each direction keeps its own
 `pending_out` / `pending_offset` pair and drains before reading, so a short
 `channel_write` never drops audio and never lets the two directions interfere.
 
+## Encode input: records and rate
+
+`pcm_in` is read record by record (`abi::contracts::audio_sample`):
+`channel::RECORD_LEN` names the head record, and a read never runs past a
+sample record into the next one. A whole 6-byte record at the head is
+classified by `audio_sample::format::parse`, never by hand:
+
+- A format record naming 8000 Hz (or none at all — the port's rate until one
+  arrives) lets frames through.
+- A format record naming any other rate is logged and counted
+  (`enc_refused`), and the frames after it are dropped and counted
+  (`enc_dropped`) until a record names 8000 Hz again. G.711 is 8 kHz only and
+  `g711` does not resample; encoding them would play back slowed and stamped
+  with the wrong `pts`. Put a resampler ahead of `g711` for such a source.
+- A 6-byte record the parser rejects is logged, counted and dropped; the rate
+  in force is unchanged.
+
+A format record is never read as samples, so it leaves no remainder and the
+L/R order of the frames after it holds.
+
 ## Frame alignment
 
-`channel_read` is a byte-stream read: it returns what is in the ring, not a
-whole number of 4-byte stereo frames. Any 1–3 byte tail is **carried** to the
-next step (`enc_carry_len`, parked at the front of `enc_in_buf`) rather than
-dropped. Dropping it would shift every later frame in the stream by that many
+A sample record is whole 4-byte frames, but `channel_read` is a byte-stream
+read within one, and a write over 65535 bytes lands as several records. Any
+1–3 byte tail is **carried** to the next read (`enc_carry_len`, parked at the
+front of `enc_in_buf`) rather than dropped; a partial frame left when a format
+record arrives breaks the contract and is dropped there, not spliced. Dropping it would shift every later frame in the stream by that many
 bytes — swapping L/R and reading each sample across a frame boundary, silently,
 for the remainder of the call. The decode direction reads records, whose own
 lengths delimit them; its carry is the record parser's.

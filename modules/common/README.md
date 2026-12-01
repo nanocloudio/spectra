@@ -38,6 +38,17 @@ why `codec/container/mod.rs` can mount `mkv_demux` under `container::matroska`
 | `mkv_es` | Matroska → elementary-stream adapter (T3.1.2) | no module yet |
 | `es` | The elementary-stream boundary — the container/decoder seam (`EsSink`, Annex B framing) | no module yet |
 | `g711` | ITU-T G.711 µ-law companding | `g711` |
+| `flac_dec` | FLAC decoder (RFC 9639, clean room): metadata, CRC-checked frame headers and frames, every subframe and residual coding, all channel assignments at 4–32 bits, lockstep interleaved reconstruction in bounded state, STREAMINFO MD5 (RFC 1321) | `codec` (as `audio::flac_dec`) |
+| `flac_enc` | FLAC encoder (`flac_enc` clean room, spec r01, over RFC 9639), split under `flac_enc/`: input model, stereo assignment, constant/verbatim/fixed/LPC subframes, wasted bits, integer window, autocorrelation and Levinson–Durbin, exact Rice search with escapes, frame CRCs, STREAMINFO with MD5 (RFC 1321), hold and spill; bounded units | `encode_audio` |
+| `raster_surface` | Retained-surface assembly of admitted `VideoRaster` regions (bands or damage), split-independent, with per-frame damage | `encode_image`, `frame_select`, `encode_h264`, `encode_hevc` |
+| `zlib_enc` | zlib/DEFLATE compressor (`png_enc` clean room, spec r01 §2–§3): presets, hash chains, lazy selection, exact block costs, package-merge | `encode_image` |
+| `png_enc` | PNG and APNG writer (`png_enc` clean room, spec r01 §4–§5): CRC-32, filters, chunk packing, APNG change rectangles and delays | `encode_image` |
+| `bmp_enc` | BMP writer (`simple_formats` clean room, spec r01 §3) | `encode_image` |
+| `qoi_enc` | QOI encoder (`simple_formats` clean room, spec r01 §5, with the QOI 1.0 document for the procedure r01 redacted) | `encode_image` |
+| `y4m_enc` | YUV4MPEG2 writer with RGB to Y′CbCr conversion (`simple_formats` clean room, spec r01 §4) | `encode_image` |
+| `gif_enc` | GIF89a writer: fixed palette and median cut, dithers, LZW, change rectangles and disposal (`gif_enc` clean room, spec r01) | `encode_image` |
+| `h264_enc` | H.264 Constrained Baseline encoder (`h264_enc` clean room, spec r02), split under `h264_enc/`: colour conversion, intra/inter decisions and partitions, motion search, transform and quantisation, CAVLC, deblocking, levels, rate control and HRD, refresh | `encode_h264` |
+| `hevc_enc` | HEVC Main, 8-bit 4:2:0 encoder with its reconstruction core, IDR and low-delay P pictures, intra refresh, slice caps (`hevc_enc` clean room, spec r03), split under `hevc_enc/`: colour conversion, intra and inter prediction, merge and AMVP lists, motion search, transforms and quantisation, CABAC, residual and inter syntax, deblocking, SAO and its decision, quadtree and mode decisions, refresh constraints, slicing, levels, caps, rate control (`cqp`, `cbr`, `vbr`) and HRD, parameter sets, SEI and hvcC | `encode_hevc` |
 | `hevc` | H.265 high-level syntax — VPS/SPS/PPS, slice headers, RPS, `pred_weight_table` | `hevc_decode` |
 | `hevc_cabac` | CABAC context-variable initialisation (H.265 §9.3.2.2) | no module yet |
 | `hevc_ctx_init` | CABAC context-initialisation array for the BCM2712 phase-1 engine | no module yet |
@@ -54,6 +65,11 @@ lands here as soon as it is worth exercising on the host, which is usually one
 rung of the bring-up ladder before the bare-metal driver mounts it.
 `es`/`mkv_es` are the exception: they are the *target* design of
 `docs/reference/elementary-stream.md`, ahead of the pipeline that will use them.
+
+A core that names a sibling **inside one module** (as `png_enc` names
+`zlib_enc`) does so as `super::<core>`, not `crate::<core>`. `super::`
+resolves wherever the two are mounted side by side: a module root, the
+harness root, or a harness crate that mounts the module as a submodule.
 
 ## Mount rules
 

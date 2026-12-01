@@ -1,0 +1,47 @@
+version = "0.1.0"
+hardware_targets = ["bcm2712", "wasm", "linux"]
+
+# Frame selection: VideoRaster in, chosen frames out. Frame `first`, then
+# every `every`-th after it, `count` of them (0: no limit). Every frame is
+# assembled into a retained surface (`modules/common/raster_surface.rs`), and
+# a chosen frame goes out as one whole region. The frame-grab stage
+# (`codec` -> `frame_select` -> `encode_image`) and the decimator ahead of a
+# video encoder (rfc_encode §4.2, §4.3).
+#
+# No rp2350 build: the default surface is ~8 MiB, and no MCU workload names a
+# frame grab (rfc_encode E4 target rule).
+
+# in[0]: VideoRaster regions, bands or damage, RGB565 or RGBA8.
+[[ports]]
+name = "pixels"
+direction = "input"
+content_type = "VideoRaster"
+buffer_size = 65536
+
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+width = { param = "max_width" }
+height = { param = "max_height" }
+
+# out[0]: the chosen frames, each one whole region (FLAG_LAST, no damage).
+# The stream ends (the module finishes) after `count` frames, or when the
+# input ends.
+[[ports]]
+name = "frames"
+direction = "output"
+content_type = "VideoRaster"
+buffer_size = 65536
+
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["bands"]
+width = { param = "max_width" }
+height = { param = "max_height" }
+
+[[resources]]
+requires_contract = "channel"
+access = "read"
+
+[observability]
+exempt = "filter module — frame throughput is observed at the encoder it feeds"

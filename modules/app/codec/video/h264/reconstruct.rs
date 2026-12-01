@@ -17,18 +17,6 @@
 // Clipping table h264bsdClip and block coordinate tables h264bsdBlockX/
 // h264bsdBlockY are defined in h264bsd_intra_prediction.c -> super::intra.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    unused_variables,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::intra::*;
 use super::*;
 
@@ -2443,7 +2431,7 @@ pub unsafe fn h264bsdPredictSamples(
           overfilling is necessary.
 
 ------------------------------------------------------------------------------*/
-unsafe fn FillRow1(ref_: *const u8, fill: *mut u8, left: i32, center: i32, right: i32) {
+unsafe fn FillRow1(ref_: *const u8, fill: *mut u8, _left: i32, center: i32, _right: i32) {
     /* non-FLASCC path: memcpy(fill, ref, center) */
     core::ptr::copy_nonoverlapping(ref_, fill, center as usize);
 }

@@ -3,17 +3,6 @@
 // the OMXDL variant of h264bsdInterPrediction is skipped).
 // Ported per scratchpad PORT_RULES.md; C names kept verbatim.
 
-#![allow(
-    non_snake_case,
-    non_camel_case_types,
-    non_upper_case_globals,
-    dead_code,
-    unused_assignments,
-    unused_mut,
-    clippy::all,
-    reason = "mechanical port of h264bsd keeps C names verbatim for stage-by-stage parity diffing against the reference decoder"
-)]
-
 use super::dpb::*;
 use super::macroblock::*;
 use super::neighbour::*;
@@ -907,13 +896,12 @@ fn MedianFilter(a: i32, b: i32, c: i32) -> i32 {
 
     let mut max: i32;
     let mut min: i32;
-    let mut med: i32;
+    let med: i32;
 
     /* Code */
 
     max = a;
     min = a;
-    med = a;
     if b > max {
         max = b;
     } else if b < min {

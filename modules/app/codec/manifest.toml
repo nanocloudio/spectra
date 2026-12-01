@@ -12,18 +12,18 @@ hardware_targets = ["rp2350", "bcm2712", "wasm", "linux"]
 # because the embedded manifest omits the port.
 [[variant]]
 name = "audio"
-features = ["wav", "mp3", "aac"]
+features = ["wav", "mp3", "aac", "flac"]
 omit_ports = ["pixels", "video_in"]
 
 [[variant]]
 name = "full"
-features = ["wav", "mp3", "aac", "image", "h264"]
+features = ["wav", "mp3", "aac", "flac", "image", "h264"]
 default = true
 
 # Exactly one of the three inputs is wired; `module_new` refuses more.
 #
 # in[0]: a file's bytes — a container or bare essence stream (WAV, MP3, ADTS,
-# BMP/GIF/PNG/JPEG, Matroska), identified by sniffing. A channel write lands
+# FLAC, BMP/GIF/PNG/JPEG/QOI, Matroska), identified by sniffing. A channel write lands
 # whole or not at all, so the ring holds at least the largest unit a producer
 # writes whole: an ADTS frame, at most 8191 bytes (the bank writes 1024). The
 # audio sub-codecs take at most 2048 bytes a step (AAC; MP3 and WAV 256) into

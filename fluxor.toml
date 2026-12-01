@@ -62,19 +62,32 @@ host_tools_crate = "tests/harness"
 forbid_inline_tests = ["modules"]
 mode                = "strict"
 
-# Crate-root `#![allow(...)]` in `modules/**` is the mounted-source case:
-# each PIC module include!s the fluxor SDK wholesale (every compile sees the
-# full ABI surface and uses a subset), and the DSP/h264 ports keep whole-file
-# allows as deliberate module-shape claims (C names kept verbatim for parity
-# diffing against the reference decoders) — each carries its own reason at
-# the site.
+# Crate-root `#![allow(...)]` in `modules/**`: one exact row per file and
+# lint that states a fact about the whole file. Everything else sits on the
+# item it excuses, each with its own reason; module-level `dead_code` is not
+# used (shared cores are mounted `pub`, which keeps a staticlib's unused
+# surface live while the link's section GC drops it).
 [[ci.hygiene.allow_crate_root]]
-prefix = "modules/app/codec/"
+files = ["modules/app/codec/mod.rs"]
+lints = [
+  "clippy::missing_safety_doc",
+  "clippy::needless_range_loop",
+  "clippy::too_many_arguments",
+]
 reason = """The codec's crate-root allows are claims about the module's shape rather than any one decoder: its sub-codec kernels are `pub unsafe fn` only so the host harness can drive them, sharing one safety contract stated at each family façade, and its format decoders walk arrays in lockstep by index and pass a scan's parameters positionally, as the specifications do. `modules/app/codec/mod.rs` states each at the site."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "modules/common/"
-reason = """A shared core defines a whole surface — a register map, a uAPI, a stream contract, a container's element set — and is compiled into several consumers (the modules that mount it, the host harness, tools/hevc), each using a different subset. Which items are dead depends on the consumer, so the allow cannot move onto an item as an expectation: it would fail in whichever consumer uses that item. Each core states its own surface at the site."""
+files = ["modules/app/codec/video/h264/mod.rs"]
+lints = [
+  "non_snake_case",
+  "non_camel_case_types",
+  "non_upper_case_globals",
+  "clippy::needless_late_init",
+  "clippy::collapsible_if",
+  "clippy::collapsible_else_if",
+  "clippy::manual_range_contains",
+]
+reason = """The H.264 decoder is a mechanical port of h264bsd that keeps the reference decoder's C identifiers and C89 statement shape verbatim in every submodule (declarations at the top of a block assigned later, nested ifs, range checks written as two comparisons), so each decode stage can be diffed line by line against it. These lints are facts about the whole port, declared once at its root and inherited by the submodules; every other finding in the port is fixed in the code."""
 
 [ci.test]
 # CI phase 3.5 project gates, in order:
