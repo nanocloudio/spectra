@@ -100,6 +100,19 @@ The re-encoded spiral, decoded by an independent reader, has the same pixels
 as `codec`'s own decode of the original, in both lossless formats (BMP and
 QOI).
 
+### Several stills from one instance
+
+Wired as above, `encode_image` writes one file and finishes. To write a file
+per picture from one instance (a page each, a scale each), wire its
+`requests` and `answers` ports instead of `pixels` and `file`: it is then an
+`exchange` provider that answers each CALL, a whole-surface `VideoRaster`
+record whose `accept` names `image/png`, `image/bmp`, `image/qoi` or
+`image/jpeg`, with that file, until its requests end. Each answer is the same
+bytes the stream ports write for that picture, and each surface is allocated
+at the picture's own size, so `max_width` and `max_height` are only bounds.
+The [README](../../modules/app/encode_image/README.md#provider-mode-a-file-per-call-exchange)
+gives the outcomes, the credit rules and a wiring.
+
 ## Grab a frame from a video
 
 `frame_select` sits between the decoder and the encoder and passes only the

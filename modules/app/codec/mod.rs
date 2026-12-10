@@ -4,6 +4,11 @@
 //! Supports WAV (PCM), MP3 (MPEG-1, MPEG-2 and MPEG-2.5 Layer III), AAC (ADTS-framed) and
 //! FLAC (native `fLaC` streams, RFC 9639).
 //!
+//! Images (BMP, GIF, PNG with APNG, JPEG, QOI) go out on `pixels`: a file as
+//! one frame, or under `frames: all` every composited frame of an animated
+//! GIF or APNG in RGBA8, each preceded by a timing record on `timing` (the
+//! README's contract).
+//!
 //! # Format Detection
 //!
 //! First bytes of input determine codec:
@@ -382,8 +387,14 @@ struct DecoderState {
     image_dst_w: u16,
     image_dst_h: u16,
     image_scale_mode: u8,
-    _image_pad: u8,
+    /// `frames`: 0 `one`, 1 `all`.
+    image_frames: u8,
     image_max_bytes: u32,
+    /// `pixel_format`: 0 `rgb565`, 1 `rgba8`.
+    image_pixel_format: u8,
+    _image_pad: [u8; 3],
+    /// The `timing` output port (out[2]), or -1 when unwired.
+    timing_chan: i32,
 
     /// Encoded streams to decode before finishing (`streams`, 0: no limit).
     streams_max: u32,
@@ -515,6 +526,18 @@ mod params_def {
         // them can end. 0 keeps decoding stream after stream.
         5, streams, u32, 0
             => |s, d, len| { s.streams_max = p_u32(d, len, 0, 0); };
+
+        // Images: `one` sends a file as one frame (an animated GIF's last
+        // canvas, an APNG's default image); `all` sends every composited
+        // frame of an animated GIF or APNG, in RGBA8, each preceded on
+        // `timing` by its record. A still is one frame either way.
+        6, frames, u8, 0, enum { one=0, all=1 }
+            => |s, d, len| { s.image_frames = p_u8(d, len, 0, 0); };
+
+        // Images: the raster format of `pixels`. `rgba8` keeps alpha
+        // (straight). `frames: all` sends RGBA8 whatever this says.
+        7, pixel_format, u8, 0, enum { rgb565=0, rgba8=1 }
+            => |s, d, len| { s.image_pixel_format = p_u8(d, len, 0, 0); };
     }
 }
 
@@ -692,6 +715,12 @@ unsafe fn init_codec(s: &mut DecoderState) {
             img.dst_h = if dh == 0 { 480 } else { dh };
             img.scale_mode = sm;
             img.max_bytes = if mb == 0 { 8 * 1024 * 1024 } else { mb };
+            img.frames_all = u8::from(s.image_frames == 1);
+            img.out_format = if img.frames_all != 0 || s.image_pixel_format == 1 {
+                abi::contracts::video_raster::FORMAT_RGBA8
+            } else {
+                abi::contracts::video_raster::FORMAT_RGB565
+            };
             img.image_format = match s.format {
                 FMT_GIF => image::ImageFormat::Gif,
                 FMT_PNG => image::ImageFormat::Png,
@@ -699,7 +728,7 @@ unsafe fn init_codec(s: &mut DecoderState) {
                 FMT_QOI => image::ImageFormat::Qoi,
                 _ => image::ImageFormat::Bmp,
             };
-            image::image_init(img, syscalls, in_chan, pix_chan);
+            image::image_init(img, syscalls, in_chan, pix_chan, s.timing_chan);
             image::image_feed_detect(img, detect_ptr, detect_len);
             let tag = IMAGE_TAGS.get(match s.format {
                 FMT_GIF => 1,
@@ -1212,6 +1241,9 @@ pub unsafe extern "C" fn module_new(
         // output index 0 = `out_chan` above). Unwired = -1; the
         // image path checks before writing.
         s.pixels_chan = dev_channel_port(&*s.syscalls, 1, 1);
+        // timing port: output index 2, the per-frame records under
+        // `frames: all`. Unwired = -1, and nothing is written.
+        s.timing_chan = dev_channel_port(&*s.syscalls, 1, 2);
         s.format = FMT_DETECTING;
         s.detect_len = 0;
         s.empty_reads = 0;

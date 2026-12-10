@@ -7,7 +7,8 @@
 // neighbour, exactly as `bmp.rs` does for its rows.
 //
 // The core decodes to RGB565 by truncation, the family's own packing
-// (`store_rgb565`), so rows are copied, not converted [spec r01 §6.4, D-42].
+// (`store_rgb565`), or to RGBA8, whichever the family emits, so rows are
+// copied, not converted [spec r01 §6.4, D-42].
 //
 // Spec r01 §6.5: a frame is complete only when the core releases the last row
 // with its completion, which needs the whole input to validate. Until then
@@ -16,13 +17,18 @@
 
 use super::super::scale::Nearest;
 use super::qoi_dec::{Event, OutFormat, Params, QoiDec, Status};
-use super::{ensure_pending, log, log_dims, ImageState};
+use super::{ensure_pending, log, log_dims, out_bpp, ImageState};
 
 /// QOI-specific decoder.
 pub unsafe fn qoi_decode(s: &mut ImageState) -> bool {
     let buf = core::slice::from_raw_parts(s.encoded, s.encoded_used as usize);
+    let bpp = out_bpp(s);
     let params = Params {
-        out_format: OutFormat::Rgb565,
+        out_format: if bpp == 4 {
+            OutFormat::Rgba8
+        } else {
+            OutFormat::Rgb565
+        },
         ..Params::DEFAULT
     };
     let mut dec = match QoiDec::new(params) {
@@ -90,12 +96,12 @@ pub unsafe fn qoi_decode(s: &mut ImageState) -> bool {
                 // Every destination row that samples source row `y`. The
                 // walk is monotone, so they are the next ones in order.
                 while dy < dst_h && ymap.index() == y as usize {
-                    let dst = s.pending.add(dy * dst_w * 2);
+                    let dst = s.pending.add(dy * dst_w * bpp);
                     xmap.restart();
                     for dx in 0..dst_w {
                         let sx = xmap.index();
-                        *dst.add(dx * 2) = row[sx * 2];
-                        *dst.add(dx * 2 + 1) = row[sx * 2 + 1];
+                        let px = &row[sx * bpp..sx * bpp + bpp];
+                        core::ptr::copy_nonoverlapping(px.as_ptr(), dst.add(dx * bpp), bpp);
                         xmap.advance();
                     }
                     ymap.advance();

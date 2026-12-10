@@ -25,7 +25,7 @@
 // heap-allocated and freed before return.
 
 use super::super::scale::Nearest;
-use super::{ensure_pending, log, log_dims, store_rgb565, ImageState};
+use super::{ensure_pending, log, log_dims, store_px, ImageState};
 
 const MAX_COMPONENTS: usize = 4;
 const ZIGZAG: [u8; 64] = [
@@ -1141,13 +1141,13 @@ unsafe fn render_jpeg(
 
     for dy in 0..dst_h {
         let sy_luma = ymap.index();
-        let dst_row_off = dy * dst_w * 2;
+        let dst_row = dy * dst_w;
         xmap.restart();
         for dx in 0..dst_w {
             let sx_luma = xmap.index();
             if n_comps == 1 {
                 let v = *planes[0].add(sy_luma * plane_w + sx_luma);
-                store_rgb565(s.pending, dst_row_off + dx * 2, v, v, v);
+                store_px(s, dst_row + dx, v, v, v, 255);
             } else {
                 let y = *planes[0].add(sy_luma * plane_w + sx_luma) as i32;
                 let cb_x = sx_luma * h_ratio[1] / h_max;
@@ -1157,7 +1157,7 @@ unsafe fn render_jpeg(
                 let cb = *planes[1].add(cb_y * plane_w + cb_x) as i32;
                 let cr = *planes[2].add(cr_y * plane_w + cr_x) as i32;
                 let (r, g, b) = ycbcr_to_rgb(y, cb, cr);
-                store_rgb565(s.pending, dst_row_off + dx * 2, r, g, b);
+                store_px(s, dst_row + dx, r, g, b, 255);
             }
             xmap.advance();
         }

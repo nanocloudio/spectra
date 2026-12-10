@@ -16,7 +16,13 @@
 //! Memory layout (heap, via `syscalls.heap_alloc`):
 //!   * `encoded[]` — accumulator for the encoded source bytes (up to
 //!     `max_bytes`, 8 MiB default = 1920x1080 24-bit + slack)
-//!   * `pending[]` — decoded RGB565 LE frame (width x height x 2)
+//!   * `pending[]` — the decoded frame, RGB565 LE (width x height x 2) or,
+//!     under `pixel_format: rgba8` or `frames: all`, RGBA8 (x 4)
+//!   * under `frames: all`, for an animated GIF or APNG, the [`Anim`]
+//!     buffers: the RGBA8 canvas, the previous-canvas copy when a frame
+//!     disposes to PREVIOUS, and one frame's decode scratch, all sized from
+//!     a scan of the whole file and allocated before the first frame goes
+//!     out, so a file too large for the arena is refused before any output
 //!
 //! Both are freed and re-allocated when dimensions change, and allocated
 //! lazily on first byte / first decode so audio-only deployments don't pay
@@ -25,10 +31,18 @@
 //!
 //! A decoded image goes out as one `VideoRaster` region covering the whole
 //! surface: its `video_raster` header, then `pending[]`.
+//!
+//! **Frames.** Under `frames: one` (the default) a file is one frame: an
+//! animated GIF's last composited canvas, an APNG's default image. Under
+//! `frames: all` every composited frame of an animated GIF or APNG goes out
+//! as its own whole region in RGBA8, straight alpha, one frame per step
+//! ([`Phase::Frame`]); a still is one frame. Each frame is preceded on the
+//! optional `timing` port by a 16-byte record ([`anim_canvas::timing_record`]).
 
 use super::abi::contracts::video_raster as vr;
 use super::abi::SyscallTable;
 use super::dev_log;
+use super::scale::Nearest;
 use fluxor_rt::StepReturn;
 
 pub mod bmp;
@@ -42,6 +56,10 @@ pub mod qoi;
 /// cores rather than copied. Clean room, `simple_formats` spec r01 (released).
 #[path = "../../../common/qoi_dec.rs"]
 pub mod qoi_dec;
+
+/// Animated-image compositing and timing, mounted from `modules/common`.
+#[path = "../../../common/anim_canvas.rs"]
+pub mod anim_canvas;
 
 // ── Format dispatch ───────────────────────────────────────────────────────
 
@@ -107,6 +125,57 @@ pub enum Phase {
     Decoded = 1,
     Draining = 2,
     Error = 3,
+    /// `frames: all`, an animation under way: decode and composite the next
+    /// frame into `pending[]`, then drain it.
+    Frame = 4,
+}
+
+/// An animation under `frames: all`: the canvas, the scan's results, and
+/// where the next frame starts. Zero (`active == 0`) when none is.
+#[repr(C)]
+pub struct Anim {
+    pub(super) active: u8,
+    /// GIF: the file has a global colour table (`palette`).
+    pub(super) gct_present: u8,
+    /// The pending disposal of the last frame drawn, an
+    /// `anim_canvas::Dispose`; for GIF, the disposal method as written.
+    pub(super) dispose: u8,
+    /// A frame has been drawn, so `dispose` and `rect` apply.
+    pub(super) drawn: u8,
+    /// Canvas extent (the GIF logical screen, the PNG image).
+    pub(super) w: u32,
+    pub(super) h: u32,
+    /// Byte offset in `encoded[]` of the next frame's first block or chunk.
+    pub(super) cursor: u32,
+    /// Frames sent so far, and in all.
+    pub(super) index: u32,
+    pub(super) count: u32,
+    /// Timing record fields that hold for the whole file.
+    pub(super) stated_count: u32,
+    pub(super) plays: u32,
+    /// The region of the last frame drawn, for its disposal.
+    pub(super) rect: anim_canvas::Region,
+    /// RGBA8 canvas (`w × h × 4`), and the previous-canvas copy (null when
+    /// no frame disposes to PREVIOUS).
+    pub(super) canvas: *mut u8,
+    pub(super) prev: *mut u8,
+    /// One frame's decode scratch, sized for the largest frame. GIF: the
+    /// indices, the de-interlace copy, the LZW dictionary. PNG: the frame's
+    /// zlib stream, its filtered scanlines, its RGBA8 pixels.
+    pub(super) work: [*mut u8; 3],
+    pub(super) work_len: [u32; 3],
+    /// The format's palette as RGBA8 (GIF: the global table; PNG: `PLTE`
+    /// with `tRNS`), and its entries.
+    pub(super) palette: [u8; 1024],
+    pub(super) palette_len: u32,
+    /// PNG: IHDR bit depth, colour type, interlace; whether `tRNS` gives a
+    /// grey or RGB key, and the key at the image's bit depth.
+    pub(super) bit_depth: u8,
+    pub(super) colour_type: u8,
+    pub(super) interlace: u8,
+    pub(super) has_key: u8,
+    pub(super) key: [u16; 3],
+    _pad: u16,
 }
 
 // ── State ─────────────────────────────────────────────────────────────────
@@ -154,6 +223,19 @@ pub struct ImageState {
     quiet_ticks: u32,
     /// Files decoded and fully drained (the parent's `streams` limit).
     pub files_done: u32,
+
+    /// `frames: all`: every frame of an animated GIF or APNG goes out.
+    pub frames_all: u8,
+    /// The output raster format, `vr::FORMAT_RGB565` or `vr::FORMAT_RGBA8`.
+    pub out_format: u8,
+    /// Bytes of `timing` sent; `TIMING_RECORD` when none is owed.
+    timing_pos: u8,
+    _pad2: u8,
+    /// The `timing` output port, or -1 when unwired.
+    pub timing_chan: i32,
+    /// The record that precedes the frame in `pending[]` on `timing`.
+    timing: [u8; anim_canvas::TIMING_RECORD],
+    pub(super) anim: Anim,
 }
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -163,10 +245,13 @@ pub unsafe fn image_init(
     syscalls: *const SyscallTable,
     in_chan: i32,
     out_chan: i32,
+    timing_chan: i32,
 ) {
     s.syscalls = syscalls;
     s.in_chan = in_chan;
     s.out_chan = out_chan;
+    s.timing_chan = timing_chan;
+    s.timing_pos = anim_canvas::TIMING_RECORD as u8;
     // params (dst_w / dst_h / scale_mode / max_bytes) are written by
     // the parent's TLV walker before image_init is called; we leave
     // them alone here. Buffers + phase are reset though.
@@ -204,6 +289,7 @@ pub unsafe fn image_feed_detect(s: &mut ImageState, buf: *const u8, len: usize) 
 pub unsafe fn image_is_done(s: &ImageState) -> bool {
     matches!(s.phase, Phase::Error)
         || (matches!(s.phase, Phase::Draining)
+            && s.anim.active == 0
             && s.header_pos as usize >= vr::HEADER
             && s.pending_pos >= s.pending_size)
 }
@@ -243,6 +329,22 @@ pub unsafe fn image_step(s: &mut ImageState) -> StepReturn {
         }
 
         Phase::Draining => {
+            // The frame's timing record goes first, whole or not at all.
+            if (s.timing_pos as usize) < anim_canvas::TIMING_RECORD {
+                if s.timing_chan < 0 {
+                    s.timing_pos = anim_canvas::TIMING_RECORD as u8;
+                } else {
+                    let w = ((*s.syscalls).channel_write)(
+                        s.timing_chan,
+                        s.timing.as_ptr(),
+                        anim_canvas::TIMING_RECORD,
+                    );
+                    if w == anim_canvas::TIMING_RECORD as i32 {
+                        s.timing_pos = anim_canvas::TIMING_RECORD as u8;
+                    }
+                    return StepReturn::Continue;
+                }
+            }
             if (s.header_pos as usize) < vr::HEADER {
                 let w = ((*s.syscalls).channel_write)(
                     s.out_chan,
@@ -266,6 +368,12 @@ pub unsafe fn image_step(s: &mut ImageState) -> StepReturn {
                 }
                 return StepReturn::Continue;
             }
+            // A frame of an animation drained: decode the next one.
+            if s.anim.active != 0 && s.anim.index < s.anim.count {
+                s.phase = Phase::Frame;
+                return StepReturn::Continue;
+            }
+            anim_release(s);
             // Fully drained — reset for the next image. Bank's
             // FLUSH on the next file lines this up.
             s.files_done = s.files_done.saturating_add(1);
@@ -277,6 +385,22 @@ pub unsafe fn image_step(s: &mut ImageState) -> StepReturn {
         }
 
         Phase::Decoded => {
+            s.phase = Phase::Draining;
+            StepReturn::Continue
+        }
+
+        Phase::Frame => {
+            let ok = match s.image_format {
+                ImageFormat::Gif => gif::gif_anim_frame(s),
+                ImageFormat::Png => png::png_anim_frame(s),
+                _ => false,
+            };
+            if !ok {
+                anim_release(s);
+                s.phase = Phase::Error;
+                return StepReturn::Continue;
+            }
+            s.anim.index += 1;
             s.phase = Phase::Draining;
             StepReturn::Continue
         }
@@ -356,8 +480,17 @@ pub unsafe fn image_step(s: &mut ImageState) -> StepReturn {
                 }
             }
             if !decode_buffer(s) {
+                anim_release(s);
                 s.phase = Phase::Error;
                 return StepReturn::Continue;
+            }
+            if s.anim.active != 0 {
+                s.phase = Phase::Frame;
+                return StepReturn::Continue;
+            }
+            if s.frames_all != 0 {
+                // A still under `frames: all`: one frame, shown once.
+                set_timing(s, anim_canvas::timing_record(0, 0, 1, 1));
             }
             s.phase = Phase::Decoded;
             StepReturn::Continue
@@ -458,10 +591,10 @@ pub(super) fn be_u32(b: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-/// Allocate or re-allocate `s.pending` to fit `dst_w × dst_h × 2`
-/// bytes (RGB565 LE). Format decoders call this once per decode after
-/// they have parsed their dimensions. Re-uses the buffer when the
-/// size matches the previous decode.
+/// Allocate or re-allocate `s.pending` to fit `dst_w × dst_h` pixels of
+/// `s.out_format` (RGB565 LE, 2 bytes; RGBA8, 4). Format decoders call this
+/// once per decode after they have parsed their dimensions. Re-uses the
+/// buffer when the size matches the previous decode.
 pub(super) unsafe fn ensure_pending(s: &mut ImageState, dst_w: usize, dst_h: usize) -> bool {
     // `dst_w`/`dst_h` come from YAML params and are only bounded by u16, so
     // 65535x65535x2 is 8.6 GB — which WRAPS a 32-bit `usize` (rp2350, wasm32)
@@ -470,7 +603,7 @@ pub(super) unsafe fn ensure_pending(s: &mut ImageState, dst_w: usize, dst_h: usi
     // cannot wrap and refuse what will not fit an allocation request.
     let dst_bytes = match (dst_w as u64)
         .checked_mul(dst_h as u64)
-        .and_then(|px| px.checked_mul(2))
+        .and_then(|px| px.checked_mul(out_bpp(s) as u64))
     {
         Some(n) if n <= u32::MAX as u64 => n as usize,
         _ => {
@@ -491,7 +624,7 @@ pub(super) unsafe fn ensure_pending(s: &mut ImageState, dst_w: usize, dst_h: usi
         s.pending_size = dst_bytes as u32;
     }
     s.pending_pos = 0;
-    let header = vr::Header::whole(dst_w as u16, dst_h as u16, vr::FORMAT_RGB565);
+    let header = vr::Header::whole(dst_w as u16, dst_h as u16, s.out_format);
     if header.write(&mut s.header).is_none() {
         log(s, b"[img] output raster has no extent");
         return false;
@@ -503,10 +636,99 @@ pub(super) unsafe fn ensure_pending(s: &mut ImageState, dst_w: usize, dst_h: usi
 /// Pack a (r,g,b) triple (each 0..=255) into RGB565 little-endian
 /// at `dst[off..off+2]`.
 #[inline(always)]
-pub(super) unsafe fn store_rgb565(dst: *mut u8, off: usize, r: u8, g: u8, b: u8) {
+unsafe fn store_rgb565(dst: *mut u8, off: usize, r: u8, g: u8, b: u8) {
     let v = (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3);
     *dst.add(off) = (v & 0xFF) as u8;
     *dst.add(off + 1) = (v >> 8) as u8;
+}
+
+/// Bytes per output pixel.
+#[inline(always)]
+pub(super) fn out_bpp(s: &ImageState) -> usize {
+    if s.out_format == vr::FORMAT_RGBA8 {
+        4
+    } else {
+        2
+    }
+}
+
+/// Store output pixel `i` of `pending[]`: RGB565 LE (alpha dropped) or
+/// RGBA8, as `s.out_format` says.
+#[inline(always)]
+pub(super) unsafe fn store_px(s: &ImageState, i: usize, r: u8, g: u8, b: u8, a: u8) {
+    if s.out_format == vr::FORMAT_RGBA8 {
+        let p = s.pending.add(i * 4);
+        *p = r;
+        *p.add(1) = g;
+        *p.add(2) = b;
+        *p.add(3) = a;
+    } else {
+        store_rgb565(s.pending, i * 2, r, g, b);
+    }
+}
+
+/// Scale an RGBA8 `sw × sh` canvas into `pending[]` (nearest neighbour,
+/// as every format does), allocating it first.
+pub(super) unsafe fn render_rgba(s: &mut ImageState, src: &[u8], sw: usize, sh: usize) -> bool {
+    let dst_w = s.dst_w as usize;
+    let dst_h = s.dst_h as usize;
+    if !ensure_pending(s, dst_w, dst_h) {
+        return false;
+    }
+    let mut ymap = Nearest::new(sh, dst_h);
+    let mut xmap = Nearest::new(sw, dst_w);
+    for dy in 0..dst_h {
+        let row = ymap.index() * sw * 4;
+        xmap.restart();
+        for dx in 0..dst_w {
+            let p = row + xmap.index() * 4;
+            store_px(
+                s,
+                dy * dst_w + dx,
+                src[p],
+                src[p + 1],
+                src[p + 2],
+                src[p + 3],
+            );
+            xmap.advance();
+        }
+        ymap.advance();
+    }
+    true
+}
+
+/// Owe `rec` on `timing` ahead of the frame about to drain.
+pub(super) fn set_timing(s: &mut ImageState, rec: [u8; anim_canvas::TIMING_RECORD]) {
+    s.timing = rec;
+    s.timing_pos = 0;
+}
+
+/// Allocate `len` bytes for an animation buffer, or log `what` and fail.
+pub(super) unsafe fn anim_alloc(s: &mut ImageState, len: usize, what: &[u8]) -> *mut u8 {
+    let p = if len == 0 || len > u32::MAX as usize {
+        core::ptr::null_mut()
+    } else {
+        ((*s.syscalls).heap_alloc)(len as u32)
+    };
+    if p.is_null() {
+        log(s, what);
+    }
+    p
+}
+
+/// Give back every animation buffer and end the animation.
+pub(super) unsafe fn anim_release(s: &mut ImageState) {
+    let a = &mut s.anim;
+    for p in [a.canvas, a.prev, a.work[0], a.work[1], a.work[2]] {
+        if !p.is_null() {
+            ((*s.syscalls).heap_free)(p);
+        }
+    }
+    a.canvas = core::ptr::null_mut();
+    a.prev = core::ptr::null_mut();
+    a.work = [core::ptr::null_mut(); 3];
+    a.work_len = [0; 3];
+    a.active = 0;
 }
 
 /// Decode `s.encoded[..s.encoded_used]` into `s.pending` (RGB565 LE).
@@ -514,10 +736,16 @@ pub(super) unsafe fn store_rgb565(dst: *mut u8, off: usize, r: u8, g: u8, b: u8)
 /// their own files (`gif.rs`, `png.rs`, `image_jpeg.rs`)
 /// and write straight into `s.pending` via the shared helpers below.
 /// Returns false on any parse / format failure.
+///
+/// Under `frames: all` an animated GIF or APNG is not decoded here: the
+/// format scans it, allocates its [`Anim`] buffers and sets `anim.active`,
+/// and the frames follow in [`Phase::Frame`].
 unsafe fn decode_buffer(s: &mut ImageState) -> bool {
     match s.image_format {
         ImageFormat::Bmp => bmp::bmp_decode(s),
+        ImageFormat::Gif if s.frames_all != 0 => gif::gif_anim_begin(s),
         ImageFormat::Gif => gif::gif_decode(s),
+        ImageFormat::Png if s.frames_all != 0 => png::png_anim_begin(s),
         ImageFormat::Png => png::png_decode(s),
         ImageFormat::Jpeg => jpeg::jpeg_decode(s),
         ImageFormat::Qoi => qoi::qoi_decode(s),
