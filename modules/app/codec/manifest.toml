@@ -13,7 +13,7 @@ hardware_targets = ["rp2350", "bcm2712", "wasm", "linux"]
 [[variant]]
 name = "audio"
 features = ["wav", "mp3", "aac", "flac"]
-omit_ports = ["pixels", "video_in"]
+omit_ports = ["pixels", "video_in", "timing"]
 
 [[variant]]
 name = "full"
@@ -93,6 +93,17 @@ buffer_size = 1048576
 # Largest WRITE_CHUNK across the sub-codecs that share this port:
 # video/mod.rs WRITE_CHUNK = 16384 (image/mod.rs WRITE_CHUNK = 1024).
 max_record = 16384
+
+# out[2]: under `frames: all`, one 16-byte little-endian record per image
+# frame, written before that frame's raster on `pixels`: frame index, delay
+# in ms, the frame count the format states (0: not stated), the play count
+# (0: forever). The layout is the codec README's contract. Optional: unwired,
+# nothing is written. Not in the `audio` variant.
+[[ports]]
+name = "timing"
+direction = "output"
+content_type = "OctetStream"
+max_record = 16
 
 # Module-scope observability — exempt (see standards/observability.md §6).
 [observability]

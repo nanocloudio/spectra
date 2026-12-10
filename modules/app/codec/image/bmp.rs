@@ -14,8 +14,8 @@
 
 use super::super::scale::Nearest;
 use super::{
-    ensure_pending, le_i32, le_u16, le_u32, log, log_dims, store_rgb565, ImageState,
-    BMP_HEADER_LEN, BMP_MAGIC,
+    ensure_pending, le_i32, le_u16, le_u32, log, log_dims, store_px, ImageState, BMP_HEADER_LEN,
+    BMP_MAGIC,
 };
 
 /// `biCompression` values.
@@ -195,7 +195,7 @@ pub unsafe fn bmp_decode(s: &mut ImageState) -> bool {
             sy_raw
         };
         let row = &pixel_data[sy * row_stride..(sy + 1) * row_stride];
-        let dst_row_off = dy * dst_w * 2;
+        let dst_row = dy * dst_w;
         xmap.restart();
         for dx in 0..dst_w {
             let sx = xmap.index();
@@ -217,7 +217,7 @@ pub unsafe fn bmp_decode(s: &mut ImageState) -> bool {
                     palette[idx as usize]
                 }
             };
-            store_rgb565(s.pending, dst_row_off + dx * 2, r, g, b);
+            store_px(s, dst_row + dx, r, g, b, 255);
             xmap.advance();
         }
         ymap.advance();

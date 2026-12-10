@@ -36,6 +36,34 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 65536
 
+# in[1] and out[1]: the same encoder as an `exchange` provider (`serve.rs`),
+# a file per CALL, so one instance writes N files. A request is a CALL, verb
+# 0 (no binding), `content-type` `application/vnd.nanocloud.fluxor.video-
+# raster.v1`, its body one whole-surface `VideoRaster` record; `accept` names
+# `image/png`, `image/bmp`, `image/qoi` or `image/jpeg` (`container`'s file
+# without one). The answer is OK with the file as its body under the
+# requester's credit, or a raised TOO_LARGE, REFUSED, FAILED or BUSY. One
+# exchange is served at a time and four more held. An instance wires these two
+# or `pixels`/`file`, never both. `max_record` is one exchange record
+# (`RECORD_MAX`).
+[[ports]]
+name = "requests"
+index = 1
+direction = "input"
+content_type = "ExchangeRequest"
+required = false
+max_record = 8192
+buffer_size = 16384
+
+[[ports]]
+name = "answers"
+index = 1
+direction = "output"
+content_type = "ExchangeResponse"
+required = false
+max_record = 8192
+buffer_size = 65536
+
 [[resources]]
 requires_contract = "channel"
 access = "read"

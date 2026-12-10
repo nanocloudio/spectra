@@ -51,6 +51,109 @@ surfaces alone are about 16 MiB, and no MCU workload names an image encoder
 | --- | --- | --- | --- |
 | `pixels` | in (0) | `VideoRaster` | Regions, RGB565 or RGBA8; facts `formats = [rgb565, rgba8]`, `regions = [damage, bands]`, `width`/`height` bound to `max_width`/`max_height` |
 | `file` | out (0) | `OctetStream` | The PNG or APNG datastream, ending with `IEND`. The module finishes once it is drained |
+| `requests` | in (1) | `ExchangeRequest` | Provider mode: CALLs, each a picture to encode (below) |
+| `answers` | out (1) | `ExchangeResponse` | Provider mode: each CALL's answer, the file as its body |
+
+An instance wires `pixels` and `file` (stream mode) or `requests` and
+`answers` (provider mode), never both: the two modes share one encoder and
+one heap, so a graph that needs both runs two instances. Any other wiring
+refuses construction (`E_PARAM`).
+
+## Provider mode: a file per CALL (`exchange`)
+
+Stream mode writes one still and finishes. As an `exchange` provider
+(`serve.rs`; fluxor `contracts/exchange.rs`) one instance writes a file per
+request until its request channel ends, so a run that makes N files (a page
+each, a device pixel ratio each) needs one instance.
+
+**Request.** A CALL, verb 0 (no binding), with `content-type`
+`application/vnd.nanocloud.fluxor.video-raster.v1` and a body of one
+whole-surface `VideoRaster` record (`Header::whole`: the 20-byte header, then
+every pixel), RGB565 or RGBA8. `accept` names the file: `image/png`,
+`image/bmp`, `image/qoi` or `image/jpeg`, most wanted first; the first this
+instance writes is answered. `*/*` and `image/*`, or no `accept` at all, take
+`container`. Parameters on an entry (`q`) are not read; the target is not
+read. Every other parameter applies as in stream mode (`level`, `filter`,
+`bmp_format`, `quality`, `huffman`, …).
+
+**Answer.** OK, with `content-type` `image/png` (or the file's type), and the
+file as the body: a HEAD with MORE, then BODY records, the last without MORE.
+The body never passes the credit the requester grants (`resp_credit`, then
+CREDIT records); a requester granting a byte at a time is sent a byte at a
+time. The bytes equal what `file` carries in stream mode for that one frame
+with the same parameters (`tests/encode_image_exchange.rs` checks every
+container). Refusals are raised (`RAISED`) and carry no body:
+
+| Outcome | When |
+| --- | --- |
+| REFUSED | another op (PUBLISH, OPEN), a verb, BROADCAST, another `content-type`, an `accept` naming no file this instance writes; a BMP `bmp_format = rgb565` asked of RGBA8 pixels |
+| TOO_LARGE | `surface_w` past `max_width` or `surface_h` past `max_height`, decided on the header before any pixel is granted; JPEG `huffman = optimal` past `optimal_max_pixels`; a surface the heap cannot hold |
+| FAILED | a header that does not decode or is not a whole surface; a body that ends short of its header, or runs past it |
+| BUSY | one CALL is served and four are held (below); the request may be repeated |
+
+A file is written when its parameters are valid for it: with `opaque_alpha =
+drop` a PNG provider writes PNG and QOI and refuses BMP and JPEG. `container`
+itself must be `png`, `bmp`, `qoi` or `jpeg` with valid parameters, or
+construction is refused.
+
+**Concurrency.** One exchange is served at a time, because a surface can be
+tens of MiB and the arena holds one. The contract lets a provider hold a body
+back per exchange by granting no request-body credit ("a side that holds a
+body back stops granting, and the other stops sending that exchange's body
+and nothing else's"), so up to four further CALLs are held: each HEAD is read
+(the channel carries every exchange, and a HEAD left unread would hold back
+the records of the one being served, its CREDITs among them), kept whole with
+its inline bytes, and granted nothing until its turn, oldest first. Response
+credit a held CALL is given while it waits is kept. A sixth CALL at once is
+answered BUSY at once. A BODY record for a held CALL is past its (zero)
+credit and aborts it `CREDIT_OVERRUN`.
+
+**Request-body credit.** The provider grants 64 KiB at a time, topped up as
+bytes arrive, and once the header is admitted never past one byte beyond the
+body its header states, so a body that runs long is seen to rather than left
+waiting. Bytes past the credit granted abort the exchange `CREDIT_OVERRUN`.
+
+**ABORT.** An ABORT from the requester ends its exchange wherever it is:
+held, taking its body, or mid-answer. Its surface is freed, records held for
+it are dropped, and nothing further is written for it.
+
+**End.** When the request channel ends the instance answers what it can
+still finish: an exchange whose body is whole is encoded and sent under the
+credit it has. One still taking its body, or out of credit (no CREDIT can come
+now), is aborted `PEER_GONE`. Then the module finishes.
+
+**Memory (R2).** Nothing is sized by `max_width × max_height` in this mode:
+those are bounds. Each exchange allocates its surface at its own
+`surface_w × surface_h × bytes-per-pixel` once its header is admitted (and,
+for `huffman = optimal`, the JPEG coefficient store at its own size), and
+frees both when it ends. Shared for every exchange: the compressor (about
+600 KiB), `idat_size + 128` of output assembly and `3 · max_width · 4 + 1` of
+rows (PNG), a unit buffer of at most `5 · max_width + 23` bytes (BMP, QOI,
+JPEG), and 40 KiB of records (the one being read and the four held). The
+encoder state is made anew per exchange (the PNG writer and compressor reset,
+a fresh BMP, QOI or JPEG writer), so nothing carries from one file to the
+next. The declared arena is 32 MiB, so a surface of up to about 31 MiB fits
+beside the shared buffers: 3840 × 2160 in RGB565 (16.6 MB) or 2560 × 2560 in
+RGBA8 (26.2 MB), but not 3840 × 2160 in RGBA8 (33.2 MB), which needs a graph
+that grants the instance a larger heap (`heap.arena_bytes`) or is answered
+TOO_LARGE.
+
+Wiring, beside a requester whose `encode`/`encoded` ports are an
+`ExchangeRequest` output and an `ExchangeResponse` input:
+
+```yaml
+modules:
+  - name: png
+    type: encode_image
+    container: png
+    max_width: 3840
+    max_height: 2160
+wiring:
+  - from: app.encode
+    to: png.requests
+  - from: png.answers
+    to: app.encoded
+```
 
 ## Parameters [spec r01 §1.4]
 
@@ -146,7 +249,8 @@ parameters size.
 
 ## Memory [spec r01 §6.1]
 
-Allocated once, in `module_new`, from the parameters:
+In stream mode, allocated once, in `module_new`, from the parameters (provider
+mode sizes its surfaces per exchange, above):
 - two surfaces of `max_width · max_height · 4` (the second only for APNG);
 - the compressor, about 600 KiB;
 - `idat_size + 128` of output assembly;
@@ -194,6 +298,11 @@ The declared arena is 32 MiB, which holds the defaults (about 22 MiB).
   from raster records: vectors, split and drain independence, a 48-byte
   output ring, and the error outputs.
 - `codec_gif.rs` and `codec_bmp.rs` decode this module's GIFs and BMPs (all three layouts) with Spectra's own decoder.
+- `encode_image_exchange.rs` drives provider mode: several CALLs (sizes
+  differing call to call) answered with the stream-mode bytes for PNG, BMP,
+  QOI and JPEG, a body split anyhow, credit honoured down to a byte at a
+  time, every refusal, CALLs held and BUSY, ABORT mid-request, mid-response
+  and while held, the request channel's end, and surfaces sized per request.
 - `encode_image_module.rs` drives this module end to end: V6 and A1 from raster
   records; bands, damage rectangles and arbitrary read sizes giving identical
   bytes; a consumer that drains one byte a step; the terminal errors.

@@ -48,6 +48,8 @@ pub mod y4m_enc;
 #[path = "../../common/zlib_enc.rs"]
 pub mod zlib_enc;
 
+mod serve;
+
 use png_enc::{Container, Error, FilterMode, Format, Params, PngWriter, Status, Unchanged};
 use raster_surface::SurfaceAssembler;
 use zlib_enc::{Deflate, Level};
@@ -245,6 +247,9 @@ struct EncodeImageState {
     /// entries; null with `standard`.
     jpeg_coef: *mut i16,
     jpeg_coef_len: usize,
+
+    // ── the `exchange` provider (`serve.rs`) ──
+    serve: serve::Serve,
 }
 
 mod params_def {
@@ -394,10 +399,11 @@ mod params_def {
 }
 
 impl EncodeImageState {
-    /// The writer's parameters, or `None` for a value outside its domain.
-    fn params(&self) -> Option<Params> {
+    /// The writer's parameters for `container` (`png` or `apng`), or `None`
+    /// for a value outside its domain.
+    fn png_params(&self, container: u8) -> Option<Params> {
         let mut p = Params::defaults();
-        p.container = match self.container {
+        p.container = match container {
             0 => Container::Png,
             1 => Container::Apng,
             _ => return None,
@@ -667,26 +673,8 @@ unsafe fn new_simple(s: &mut EncodeImageState) -> i32 {
     let edges_ok = (1..=EDGE_MAX).contains(&s.max_width) && (1..=EDGE_MAX).contains(&s.max_height);
     let (mw, mh) = (s.max_width as u32, s.max_height as u32);
     let writer = match s.container {
-        2 if s.bmp_format <= 2 && s.row_order <= 1 && s.opaque_alpha == 0 => {
-            let p = BmpParams {
-                format: match s.bmp_format {
-                    0 => BmpFormat::Rgb24,
-                    1 => BmpFormat::Rgba32,
-                    _ => BmpFormat::Rgb565,
-                },
-                top_down: s.row_order == 1,
-                ppm: s.ppm,
-            };
-            p.valid()
-                .then_some((Simple::Bmp(BmpWriter::new(p)), bmp_enc::unit_capacity(mw)))
-        }
-        3 if s.colorspace <= 1 && s.opaque_alpha <= 1 => {
-            let p = QoiParams {
-                drop_alpha: s.opaque_alpha == 1,
-                linear: s.colorspace == 1,
-            };
-            Some((Simple::Qoi(QoiWriter::new(p)), qoi_enc::unit_capacity(mw)))
-        }
+        2 => bmp_params(s).map(|p| (Simple::Bmp(BmpWriter::new(p)), bmp_enc::unit_capacity(mw))),
+        3 => qoi_params(s).map(|p| (Simple::Qoi(QoiWriter::new(p)), qoi_enc::unit_capacity(mw))),
         4 if s.chroma <= 3
             && s.matrix <= 1
             && s.range <= 1
@@ -754,6 +742,32 @@ unsafe fn new_simple(s: &mut EncodeImageState) -> i32 {
     core::ptr::write(&mut s.frames, vr::Frames::new(s.max_width, s.max_height));
     core::ptr::write(&mut s.first, None);
     0
+}
+
+/// The BMP parameters [sf r01 §3.1], or `None` outside their domain or with
+/// `opaque_alpha = drop` [sf r01 §1.7].
+fn bmp_params(s: &EncodeImageState) -> Option<BmpParams> {
+    if s.bmp_format > 2 || s.row_order > 1 || s.opaque_alpha != 0 {
+        return None;
+    }
+    let p = BmpParams {
+        format: match s.bmp_format {
+            0 => BmpFormat::Rgb24,
+            1 => BmpFormat::Rgba32,
+            _ => BmpFormat::Rgb565,
+        },
+        top_down: s.row_order == 1,
+        ppm: s.ppm,
+    };
+    p.valid().then_some(p)
+}
+
+/// The QOI parameters [sf r01 §5.1], or `None` outside their domain.
+fn qoi_params(s: &EncodeImageState) -> Option<QoiParams> {
+    (s.colorspace <= 1 && s.opaque_alpha <= 1).then_some(QoiParams {
+        drop_alpha: s.opaque_alpha == 1,
+        linear: s.colorspace == 1,
+    })
 }
 
 /// The GIF parameters [gif r01 §3.1], or `None` outside their domain
@@ -919,25 +933,30 @@ unsafe fn drain_unit(s: &mut EncodeImageState) {
     }
 }
 
-/// Run the writer through up to `UNITS_PER_STEP` units of the current frame
-/// (or, for GIF, of whatever it has to write).
-unsafe fn write_units(s: &mut EncodeImageState) -> StepReturn {
+/// The simple writer's next unit of the current frame into the unit buffer:
+/// its length, or `None` once the writer has nothing more to write.
+unsafe fn next_unit(s: &mut EncodeImageState) -> Option<usize> {
     let (w, h, f) = s.first.unwrap_or((0, 0, 0));
     let bpp = vr::bytes_per_pixel(f).unwrap_or(4);
     let frame = core::slice::from_raw_parts(s.frame, w as usize * h as usize * bpp);
     let unit = core::slice::from_raw_parts_mut(s.unit, s.unit_cap);
     let mut gb = gif_bufs(s);
     let coef = buf(s.jpeg_coef, s.jpeg_coef_len);
+    match &mut s.simple {
+        Simple::Bmp(wr) => wr.next_unit(frame, unit),
+        Simple::Qoi(wr) => wr.next_unit(frame, unit),
+        Simple::Y4m(wr) => wr.next_unit(frame, unit),
+        Simple::Gif(wr) => wr.next_unit(frame, &mut gb, unit),
+        Simple::Jpeg(wr) => wr.next_unit(frame, coef, unit),
+        Simple::None => None,
+    }
+}
+
+/// Run the writer through up to `UNITS_PER_STEP` units of the current frame
+/// (or, for GIF, of whatever it has to write).
+unsafe fn write_units(s: &mut EncodeImageState) -> StepReturn {
     for _ in 0..UNITS_PER_STEP {
-        let next = match &mut s.simple {
-            Simple::Bmp(wr) => wr.next_unit(frame, unit),
-            Simple::Qoi(wr) => wr.next_unit(frame, unit),
-            Simple::Y4m(wr) => wr.next_unit(frame, unit),
-            Simple::Gif(wr) => wr.next_unit(frame, &mut gb, unit),
-            Simple::Jpeg(wr) => wr.next_unit(frame, coef, unit),
-            Simple::None => None,
-        };
-        match next {
+        match next_unit(s) {
             Some(n) => {
                 s.unit_len = n;
                 s.unit_off = 0;
@@ -1114,17 +1133,33 @@ pub unsafe extern "C" fn module_new(
         } else {
             params_def::set_defaults(s);
         }
+        core::ptr::write(&mut s.simple, Simple::None);
+        // The `exchange` provider: `requests` and `answers`, in place of
+        // `pixels` and `file`. The two modes share the encoder and the heap,
+        // so an instance is one or the other.
+        s.serve.requests = dev_channel_port(sys, 0, 1);
+        s.serve.answers = dev_channel_port(sys, 1, 1);
+        if s.serve.requests >= 0 || s.serve.answers >= 0 {
+            if s.serve.requests < 0 || s.serve.answers < 0 || in_chan >= 0 || out_chan >= 0 {
+                log(
+                    sys,
+                    1,
+                    b"[encode_image] E_PARAM: wire requests and answers together, and neither with pixels or file",
+                );
+                return -22;
+            }
+            return serve::new(s);
+        }
+        s.serve.requests = -1;
         if s.container >= 2 {
-            core::ptr::write(&mut s.simple, Simple::None);
             return new_simple(s);
         }
-        core::ptr::write(&mut s.simple, Simple::None);
         let hold_len = if s.container == 1 && s.unchanged == 1 {
             s.hold_bytes as usize
         } else {
             0
         };
-        let prm = match s.params() {
+        let prm = match s.png_params(s.container) {
             Some(p)
                 if p.validate(hold_len).is_ok()
                     && s.max_width <= EDGE_MAX
@@ -1196,6 +1231,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         let sys = &*s.syscalls;
 
+        if s.serve.requests >= 0 {
+            return serve::step(s);
+        }
         if s.failed && gif_close(s) {
             return StepReturn::Continue;
         }
