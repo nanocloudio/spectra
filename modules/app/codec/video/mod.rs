@@ -61,8 +61,9 @@ const WRITE_CHUNK: usize = 16384;
 /// most a few start codes.
 const ES_HEADROOM: u32 = 8 * 1024;
 
-/// Ticks of upstream quiet with HUP before flushing the decoder.
-const EOF_TICKS: u32 = 200;
+/// How long the input must stay hung up and drained, with every buffered
+/// unit decoded, before the decoder is flushed.
+const EOF_QUIET_MS: u32 = 200;
 
 /// Caps for the retained parameter sets (x264 SPS ≈ 25 B, PPS ≈ 10 B).
 const PS_MAX: usize = 128;
@@ -110,7 +111,9 @@ pub struct MkvH264State {
     demux: MkvDemux,
     /// Bytes of the current NAL length prefix accumulated (< nal_length_size).
     prefix_have: u8,
-    _pad1: [u8; 3],
+    /// The end-of-stream condition has held since `quiet_since_ms`.
+    quiet: u8,
+    _pad1: [u8; 2],
     prefix: [u8; 4],
     /// Payload bytes remaining in the current NAL.
     nal_remaining: u32,
@@ -156,7 +159,7 @@ pub struct MkvH264State {
     header_pos: u32,
 
     pub frames_out: u32,
-    quiet_ticks: u32,
+    quiet_since_ms: u32,
 
     // ── PTS pacing ──
     // Block timestamps queue up here at demux time (decode order ==
@@ -364,6 +367,57 @@ pub unsafe fn mkv_feed_detect(s: &mut MkvH264State, buf: *const u8, len: usize) 
 /// to format detection.
 pub unsafe fn mkv_is_done(s: &MkvH264State) -> bool {
     matches!(s.phase, VPhase::Done | VPhase::Error)
+}
+
+/// The fields a step moves when it does work; the root steps the decoder
+/// again while the mark changes.
+pub fn mkv_wake_mark(s: &MkvH264State) -> u32 {
+    let mut m = s.phase as u32;
+    for v in [
+        u32::from(s.more_pics),
+        u32::from(s.dec_ready),
+        u32::from(s.flushed),
+        u32::from(s.rec_ended),
+        u32::from(s.prefix_have),
+        u32::from(s.pts_count),
+        s.nal_remaining,
+        s.es_len,
+        s.es_pos,
+        s.es_complete,
+        s.pending_pos,
+        s.pending_size,
+        s.header_pos,
+        s.frames_out,
+    ] {
+        m = super::wake_mix(m, v);
+    }
+    m
+}
+
+/// Milliseconds from `now` until the family has work it is waiting on the
+/// clock for: the next picture's presentation time, or the end of the
+/// end-of-stream quiet.
+pub fn mkv_due_in_ms(s: &MkvH264State, now: u64) -> Option<u32> {
+    let mut due: Option<u32> = None;
+    let owed = (s.header_pos as usize) < vr::HEADER || s.pending_pos < s.pending_size;
+    if s.more_pics != 0 && !owed && s.pts_count != 0 && s.pace_base_set != 0 && now != 0 {
+        let pts = s.pts_ring.get(s.pts_head as usize).copied().unwrap_or(0);
+        if pts >= s.pace_base_pts {
+            let at = s
+                .pace_base_ms
+                .saturating_add(pts.wrapping_sub(s.pace_base_pts) as u64);
+            if at > now {
+                due = Some((at - now).min(u64::from(u32::MAX)) as u32);
+            }
+        }
+    }
+    if s.quiet != 0 && s.phase == VPhase::Run {
+        let left = EOF_QUIET_MS.saturating_sub((now as u32).wrapping_sub(s.quiet_since_ms));
+        if left > 0 {
+            due = Some(due.map_or(left, |d| d.min(left)));
+        }
+    }
+    due
 }
 
 // ── Demux sink ────────────────────────────────────────────────────────────
@@ -665,7 +719,7 @@ pub unsafe fn mkv_step(s: &mut MkvH264State) -> StepReturn {
                 let mut chunk = [0u8; IN_CHUNK];
                 let n = ((*s.syscalls).channel_read)(s.in_chan, chunk.as_mut_ptr(), chunk.len());
                 if n > 0 {
-                    s.quiet_ticks = 0;
+                    s.quiet = 0;
                     feed_demux(s, &chunk[..n as usize]);
                     if s.phase == VPhase::Error {
                         return StepReturn::Continue;
@@ -731,8 +785,12 @@ pub unsafe fn mkv_step(s: &mut MkvH264State) -> StepReturn {
                 )
             };
             if has_hup && !has_in && s.es_pos >= s.es_complete {
-                s.quiet_ticks = s.quiet_ticks.saturating_add(1);
-                if s.quiet_ticks >= EOF_TICKS {
+                let now = dev_millis(&*s.syscalls) as u32;
+                if s.quiet == 0 {
+                    s.quiet = 1;
+                    s.quiet_since_ms = now;
+                }
+                if now.wrapping_sub(s.quiet_since_ms) >= EOF_QUIET_MS {
                     if s.dec_ready != 0 && s.flushed == 0 {
                         // Release the DPB's buffered tail; the paced
                         // emit at the top of Run drains it over the
@@ -755,7 +813,7 @@ pub unsafe fn mkv_step(s: &mut MkvH264State) -> StepReturn {
                     s.phase = VPhase::Done;
                 }
             } else {
-                s.quiet_ticks = 0;
+                s.quiet = 0;
             }
             StepReturn::Continue
         }

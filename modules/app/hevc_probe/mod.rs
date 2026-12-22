@@ -40,17 +40,10 @@ const HW_VERSION: u32 = 0x202;
 /// the allocation is CPU-accessible and the cache maintenance round-trips.
 const DMA_PATTERN: u32 = 0xC0DE_2712;
 
-/// Log the version roughly once a second at a 1 ms tick, so the reading is a
-/// steady-state recurring line the UDP monitor is guaranteed to observe
-/// (standards/rig.md §5) rather than a one-shot boot line it attaches too late
-/// to see.
-const LOG_EVERY: u32 = 1000;
-
 #[repr(C)]
 struct ProbeState {
     syscalls: *const SyscallTable,
     out_chan: i32,
-    steps: u32,
     /// DMA test outcome, computed once on the first step. `dma_done` guards it
     /// so the (allocating) test runs exactly once.
     dma_done: bool,
@@ -192,7 +185,6 @@ pub unsafe extern "C" fn module_new(
         let s = &mut *(state as *mut ProbeState);
         s.syscalls = syscalls as *const SyscallTable;
         s.out_chan = out_chan;
-        s.steps = 0;
         s.dma_done = false;
         s.regs = -1;
         s.regs_off = 0;
@@ -235,38 +227,36 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::error(-1);
         }
         let s = &mut *(state as *mut ProbeState);
-        s.steps = s.steps.wrapping_add(1);
         if s.syscalls.is_null() {
-            return StepReturn::Continue;
+            return StepReturn::error(-1);
         }
         // The DMA round-trip allocates, so it runs exactly once, on the first
         // step, before any logging depends on it.
         if !s.dma_done {
             run_dma_test(s);
         }
-        // Log on the first step (so a fast pass sees it) and then periodically,
-        // as steady-state recurring lines the UDP monitor is sure to observe.
-        if s.steps == 1 || s.steps.is_multiple_of(LOG_EVERY) {
-            let sys = &*s.syscalls;
-            if s.regs < 0 {
-                if let Some((regs, off)) = open_aperture_at(sys, HEVC_MAIN_BASE) {
-                    s.regs = regs;
-                    s.regs_off = off;
-                }
+        // Log on the first step (so a fast pass sees it) and then on every
+        // step of the manifest's one-second cadence, as steady-state recurring
+        // lines the UDP monitor is sure to observe.
+        let sys = &*s.syscalls;
+        if s.regs < 0 {
+            if let Some((regs, off)) = open_aperture_at(sys, HEVC_MAIN_BASE) {
+                s.regs = regs;
+                s.regs_off = off;
             }
-            let value = if s.regs < 0 {
-                0
-            } else {
-                mmio_read32(sys, s.regs, s.regs_off + P1_VERSION)
-            };
-            let mut line = [0u8; 32];
-            let len = format_line(&mut line, value);
-            dev_log(sys, 3, line.as_ptr(), len);
-
-            let mut dma_line = [0u8; 64];
-            let dlen = format_dma(&mut dma_line, s.dma_phys, s.dma_readback, s.dma_ok);
-            dev_log(sys, 3, dma_line.as_ptr(), dlen);
         }
+        let value = if s.regs < 0 {
+            0
+        } else {
+            mmio_read32(sys, s.regs, s.regs_off + P1_VERSION)
+        };
+        let mut line = [0u8; 32];
+        let len = format_line(&mut line, value);
+        dev_log(sys, 3, line.as_ptr(), len);
+
+        let mut dma_line = [0u8; 64];
+        let dlen = format_dma(&mut dma_line, s.dma_phys, s.dma_readback, s.dma_ok);
+        dev_log(sys, 3, dma_line.as_ptr(), dlen);
         StepReturn::Continue
     }
 }

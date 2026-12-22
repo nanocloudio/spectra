@@ -370,6 +370,24 @@ fn decode_block(d: &mut Decoder, br: &mut BitReader<'_>) -> Result<(), Fault> {
     Ok(())
 }
 
+/// The fields a step moves when it does work; the root steps the decoder
+/// again while the mark changes.
+pub fn aac_wake_mark(s: &AacState) -> u32 {
+    let mut m = s.in_len;
+    for v in [
+        u32::from(s.frame_open),
+        u32::from(s.blocks_done),
+        u32::from(s.block_at),
+        s.frames_decoded,
+        s.frames_faulted,
+        u32::from(s.pending_out),
+        u32::from(s.pending_offset),
+    ] {
+        m = super::super::wake_mix(m, v);
+    }
+    m
+}
+
 /// One step: drain owed output, read input, decode at most one raw data
 /// block, write its PCM.
 pub unsafe fn aac_step(s: &mut AacState) -> StepReturn {

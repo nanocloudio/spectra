@@ -366,10 +366,14 @@ unsafe fn take_format(s: &mut G711State) {
 }
 
 /// decode: `encoded_in` records → linear samples duplicated L=R → `pcm_out`.
-unsafe fn step_decode(s: &mut G711State) {
+///
+/// One record, or one buffer of concealment silence, per step. True when
+/// more is staged here (a held record, silence still owed) and the output
+/// took everything: the caller steps the module again.
+unsafe fn step_decode(s: &mut G711State) -> bool {
     let sys = &*s.syscalls;
     if s.encoded_in < 0 || s.pcm_out < 0 {
-        return;
+        return false;
     }
     if !drain_pending(
         sys,
@@ -378,7 +382,7 @@ unsafe fn step_decode(s: &mut G711State) {
         &mut s.dec_pending_out,
         &mut s.dec_pending_offset,
     ) {
-        return;
+        return false;
     }
     // Silence owed for lost samples goes out before the unit that revealed
     // the loss, one buffer per step.
@@ -393,7 +397,7 @@ unsafe fn step_decode(s: &mut G711State) {
             &mut s.dec_pending_out,
             &mut s.dec_pending_offset,
         );
-        return;
+        return s.dec_pending_out == 0;
     }
 
     let len = s.dec_carry_len as usize;
@@ -409,10 +413,10 @@ unsafe fn step_decode(s: &mut G711State) {
     }
     let carried = s.dec_carry_len as usize;
     let (record, consumed) = match enc::parse(&s.dec_carry[..carried], DEC_CARRY) {
-        enc::Parse::NeedMore => return,
+        enc::Parse::NeedMore => return false,
         enc::Parse::Fault(_) => {
             reset_decode_stream(s);
-            return;
+            return false;
         }
         enc::Parse::Record { record, consumed } => (record, consumed),
     };
@@ -425,14 +429,14 @@ unsafe fn step_decode(s: &mut G711State) {
                 if gap > 0 && gap <= i64::from(CONCEAL_MAX_SAMPLES) {
                     s.dec_conceal_owed = gap as u32;
                     s.dec_expect_pts = Some(u.pts);
-                    return;
+                    return true;
                 }
             }
         }
     }
     if s.dec_sequence.admit(&record).is_err() {
         reset_decode_stream(s);
-        return;
+        return false;
     }
     let out_bytes = match record {
         enc::Record::Stream(st) => {
@@ -470,6 +474,7 @@ unsafe fn step_decode(s: &mut G711State) {
             &mut s.dec_pending_offset,
         );
     }
+    s.dec_carry_len > 0 && s.dec_pending_out == 0
 }
 
 /// Expand one unit's G.711 octets into stereo PCM in `out`, returning its
@@ -564,8 +569,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.syscalls.is_null() {
             return StepReturn::error(-1);
         }
+        // A read that leaves `pcm_in` bytes unread is stepped again by the
+        // channel; what decode holds in its own carry is not.
         step_encode(s);
-        step_decode(s);
+        if step_decode(s) {
+            dev_wake_self(&*s.syscalls);
+        }
         StepReturn::Continue
     }
 }

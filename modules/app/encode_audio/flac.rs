@@ -341,6 +341,18 @@ unsafe fn read_record(s: &mut EncodeAudioState) -> Read {
     Read::Took
 }
 
+/// After a terminal fault: discard what input there is, then wait for more
+/// (a write wakes the module, and a read that leaves bytes unread is owed a
+/// pass) or, once the producer has hung up and nothing is left, finish.
+unsafe fn discard_step(s: &mut EncodeAudioState) -> StepReturn {
+    // [spec r01 §2.2]
+    if discard(s) {
+        StepReturn::Done
+    } else {
+        StepReturn::Continue
+    }
+}
+
 /// Discard input until the producer hangs up; whether it has.
 unsafe fn discard(s: &mut EncodeAudioState) -> bool {
     let sys = &*s.syscalls;
@@ -358,12 +370,7 @@ unsafe fn discard(s: &mut EncodeAudioState) -> bool {
 pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
     let sys = &*s.syscalls;
     if s.flac.failed {
-        // Discard input to its end, then stop [spec r01 §2.2].
-        return if discard(s) {
-            StepReturn::Done
-        } else {
-            StepReturn::Continue
-        };
+        return discard_step(s);
     }
     for _ in 0..IO_PASSES {
         drain(s);
@@ -397,7 +404,7 @@ pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
             f.in_len = 0;
         }
         if check_failed(s) {
-            return StepReturn::Continue;
+            return discard_step(s);
         }
         log_events(s);
         if s.flac.hung_up || s.flac.enc().input_ended() {
@@ -409,7 +416,7 @@ pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
         match read_record(s) {
             Read::Took => {
                 if check_failed(s) {
-                    return StepReturn::Continue;
+                    return discard_step(s);
                 }
                 log_events(s);
             }
@@ -417,7 +424,7 @@ pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
                 s.flac.hung_up = true;
                 s.flac.enc().end_input();
                 if check_failed(s) {
-                    return StepReturn::Continue;
+                    return discard_step(s);
                 }
                 log_events(s);
             }

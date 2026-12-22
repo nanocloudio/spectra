@@ -1,0 +1,89 @@
+version = "0.1.0"
+hardware_targets = ["rp2350", "bcm2712", "wasm", "linux"]
+
+# Strip picture builder (Truffle RFC 0010 §5.5): a job names a byte range of
+# a `storage.object` key and an Appendix B.2 recipe; the picture comes out on
+# `pixels` a line at a time at the recipe's extent, never held whole. JPEG
+# (baseline; progressive at 1/8) from `jpeg_strip`, PNG (every colour type and
+# depth; Adam7 at 1/8) from `png_strip` over `inflate`, crop, downscale,
+# dither and EXIF orientation from `strip_out`, the job loop and its records
+# from `strip_job` (all `modules/common`).
+
+# Feature-set variants. The default (`full`) carries the unsuffixed
+# `strip_image.fmod`; `jpeg` is `strip_image-jpeg.fmod`, selected in a graph
+# with `variant: jpeg`. Both take the same parameters and records, so a graph
+# moves between them unchanged. `jpeg` carries no PNG decoder and no inflate:
+# no 32 KiB history and no scanlines as wide as the source, so its heap no
+# longer grows with `max_source_width` but by a progressive JPEG's row of DC.
+# A PNG given to it ends `UNSUPPORTED` (kind PNG) before any region, for the
+# node that holds the decoder to build.
+[[variant]]
+name = "full"
+features = []
+default = true
+
+[[variant]]
+name = "jpeg"
+features = ["jpeg_only"]
+[variant.capacities]
+heap_per_param = { base = 256, params = [
+    { tag = 1, default = 640, bytes_each = 25 },
+    { tag = 2, default = 4096, bytes_each = 2 },
+] }
+
+# in[0]: job records (`strip_job`: magic "SIJ1", job id, the 16-byte recipe,
+# offset u64, length u32, key). One runs at a time; the rest wait here.
+[[ports]]
+name = "jobs"
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 1024
+
+# out[0]: each picture is one damage frame on a surface of its own size (as
+# shown): a region per output line, a row, or a column when an EXIF quarter
+# turn is applied; `FLAG_LAST` on the frame's last line. A frame once begun is
+# always closed, in the background colour past a failure.
+[[ports]]
+name = "pixels"
+direction = "output"
+content_type = "VideoRaster"
+buffer_size = { default = 65536, thumbv8m = 8192 }
+
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage"]
+width = { param = "max_extent" }
+height = { param = "max_extent" }
+
+# out[1]: one 28-byte result record per job (`strip_job`: magic "SIR1"), after
+# the job's last region: its outcome, the source and surface sizes, the
+# orientation, and the store's answer when the store refused.
+[[ports]]
+name = "results"
+index = 1
+direction = "output"
+content_type = "OctetStream"
+required = false
+max_record = 28
+
+[capacities]
+# The heap: five buffers sized by the parameters (`heap_rule` in `mod.rs`,
+# whose assertions hold it over what `module_new` allocates): per pixel of
+# `max_extent` (tag 1) the row, PNG's strip line, the accumulators, the
+# dither error and the region; per pixel of `max_source_width` (tag 2) two of
+# the widest PNG scanlines and a progressive JPEG's DC; `input_bytes` (tag 6)
+# and `strip_bytes` (tag 8) themselves; and `base`, the inflate history and
+# slack (the `module_facts!` arena).
+heap_per_param = { base = 33026, params = [
+    { tag = 1, default = 640, bytes_each = 28 },
+    { tag = 2, default = 4096, bytes_each = 18 },
+    { tag = 6, default = 2048, bytes_each = 1 },
+    { tag = 8, default = 30720, bytes_each = 1 },
+] }
+
+[[resources]]
+requires_contract = "storage.object"
+access = "read"
+
+[observability]
+exempt = "builder module — its throughput is observed at the presenter its regions feed and in its per-job result records"

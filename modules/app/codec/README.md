@@ -83,7 +83,8 @@ all of them the same way:
 | `detect(&[u8]) -> Option<Format>` | claim the stream, or don't |
 | `<fam>_init(..)` | bind state to channels |
 | `<fam>_feed_detect(..)` | replay the bytes detection consumed |
-| `<fam>_step(..)` | one bounded unit of work per scheduler tick |
+| `<fam>_step(..)` | one bounded unit of work per step |
+| `<fam>_wake_mark(..)` | the fields a step moves when it does work |
 | `<fam>_is_done(..)` | stream finished |
 
 `detect` returning `None` means **"not mine"**, never "not yet": the root
@@ -266,6 +267,22 @@ The default, 0, never finishes, which suits a player fed by a bank.
 On `audio_in` and `video_in`, a record stream counts once its `END` has
 arrived and its decoder has drained, so `streams: 1` ends a graph fed by
 `media_demux` the same way.
+
+An audio decoder is reset once it has written nothing for 64 ms after its
+input hung up and drained (1024 ms while `audio` has less room than its
+largest write), so it emits the PCM it still holds. An image whose producer
+stops without hanging up is decoded once its input has stayed empty for
+200 ms; a video is flushed 200 ms after its input hung up with every
+buffered unit decoded.
+
+## Waking
+
+The module is stepped by its inputs, by outputs it found full draining, and
+by its own clock. A step that moved the root's staging or the active
+family's position (`<fam>_wake_mark`) is followed by another; otherwise the
+root arms the earliest deadline it waits on: the 5 s heartbeat (`[dec] hb`,
+which the audio rig scenario reads), the quiesce window above, an image's
+end-of-file quiet or a video picture's presentation time.
 
 ## Variants
 

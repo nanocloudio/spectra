@@ -244,7 +244,10 @@ pub(super) unsafe fn step(s: &mut EncodeImageState) -> StepReturn {
     busy |= answer(s);
     // The writer's step budget is spent: there is more to do now.
     busy |= s.serve.work == 0;
+    // A held exchange that starts now is answered next.
+    let phase = s.serve.phase;
     promote(s);
+    busy |= s.serve.phase != phase;
     if s.serve.ended
         && s.serve.phase == P_FREE
         && s.serve.q_len.iter().all(|&l| l == 0)

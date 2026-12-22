@@ -975,6 +975,27 @@ unsafe fn write_units(s: &mut EncodeImageState) -> StepReturn {
     StepReturn::Burst
 }
 
+/// After a terminal fault: close a begun GIF, then discard what input there
+/// is [spec r01 §7] and wait for more (a write wakes the module, and a read
+/// that leaves bytes unread is owed a pass) or, once the producer has hung up
+/// and nothing is left, finish.
+unsafe fn failed_step(s: &mut EncodeImageState) -> StepReturn {
+    let sys = &*s.syscalls;
+    if gif_close(s) {
+        // A unit `file` refused waits for it to drain; otherwise more of
+        // the closing GIF is due now.
+        if s.unit_off >= s.unit_len {
+            dev_wake_self(sys);
+        }
+        return StepReturn::Continue;
+    }
+    let n = (sys.channel_read)(s.pixels_in, s.in_buf.as_mut_ptr(), IN_BUF);
+    if n <= 0 && stream_status(sys, s.pixels_in) != StreamStatus::Open {
+        return StepReturn::Done;
+    }
+    StepReturn::Continue
+}
+
 /// After a terminal fault, a GIF that has begun is closed at its last good
 /// frame [gif r01 §7.10, D-37]. True while that is still being written.
 unsafe fn gif_close(s: &mut EncodeImageState) -> bool {
@@ -1051,11 +1072,11 @@ unsafe fn step_simple(s: &mut EncodeImageState) -> StepReturn {
             Ok(()) => {}
             Err(true) => {
                 fail(s, Fault::Geometry);
-                return StepReturn::Continue;
+                return failed_step(s);
             }
             Err(false) => {
                 fail(s, Fault::FormatParam);
-                return StepReturn::Continue;
+                return failed_step(s);
             }
         }
         s.writing = true;
@@ -1071,7 +1092,7 @@ unsafe fn step_simple(s: &mut EncodeImageState) -> StepReturn {
                 // [sf r01 §3.5, §4.7, §5.5]: the output is empty, and so is
                 // a GIF's [gif r02 §7.9, D-36 as revised].
                 fail(s, Fault::NoFrame);
-                return StepReturn::Continue;
+                return failed_step(s);
             }
             if let Simple::Gif(wr) = &mut s.simple {
                 // The deferred frame 1 and the trailer [gif r01 §7.8, D-35].
@@ -1234,16 +1255,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.serve.requests >= 0 {
             return serve::step(s);
         }
-        if s.failed && gif_close(s) {
-            return StepReturn::Continue;
-        }
         if s.failed {
-            // Discard input to its end, then stop [spec r01 §7].
-            let n = (sys.channel_read)(s.pixels_in, s.in_buf.as_mut_ptr(), IN_BUF);
-            if n <= 0 && stream_status(sys, s.pixels_in) != StreamStatus::Open {
-                return StepReturn::Done;
-            }
-            return StepReturn::Continue;
+            return failed_step(s);
         }
         if s.container >= 2 {
             return step_simple(s);
@@ -1263,7 +1276,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         _ => Fault::Param,
                     },
                 );
-                return StepReturn::Continue;
+                return failed_step(s);
             }
             Status::Finished => {
                 if s.writer
@@ -1302,6 +1315,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     s.extra_frames = s.extra_frames.saturating_add(1);
                 }
                 Err(_) => fail(s, Fault::Param),
+            }
+            if s.failed {
+                return failed_step(s);
             }
         }
         if s.input_ended {

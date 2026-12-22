@@ -369,16 +369,24 @@ unsafe fn drain_all(s: &mut EncodeAudioState) -> bool {
     before != (a.file_off, a.small_off, a.pay_off)
 }
 
+/// After a terminal fault: discard what input there is, then wait for more
+/// (a write wakes the module, and a read that leaves bytes unread is owed a
+/// pass) or, once the producer has hung up and nothing is left, finish.
+unsafe fn discard_step(s: &mut EncodeAudioState) -> StepReturn {
+    // [spec r03 §2.7 items 2, 4]
+    let sys = &*s.syscalls;
+    let n = (sys.channel_read)(s.pcm_in, s.in_buf.as_mut_ptr(), IN_BUF);
+    if n <= 0 && stream_status(sys, s.pcm_in) != StreamStatus::Open {
+        return StepReturn::Done;
+    }
+    StepReturn::Continue
+}
+
 /// One step of `codec = aac` [spec r03 §14.4].
 pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
     let sys = &*s.syscalls;
     if s.failed {
-        // Discard input to its end, then stop [spec r03 §2.7 items 2, 4].
-        let n = (sys.channel_read)(s.pcm_in, s.in_buf.as_mut_ptr(), IN_BUF);
-        if n <= 0 && stream_status(sys, s.pcm_in) != StreamStatus::Open {
-            return StepReturn::Done;
-        }
-        return StepReturn::Continue;
+        return discard_step(s);
     }
     let theta: Option<&Theta> = if s.aac.theta.is_null() {
         None
@@ -459,7 +467,7 @@ pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
                 s.in_len = 0;
             }
             if check_failed(s) {
-                return StepReturn::Continue;
+                return discard_step(s);
             }
             continue;
         }
@@ -474,13 +482,13 @@ pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
         let hung_up = stream_status(sys, s.pcm_in) != StreamStatus::Open;
         if read_record(s) {
             if check_failed(s) {
-                return StepReturn::Continue;
+                return discard_step(s);
             }
         } else if hung_up {
             s.input_ended = true;
             (*s.aac.enc).end_input();
             if check_failed(s) {
-                return StepReturn::Continue;
+                return discard_step(s);
             }
         } else {
             if moved {

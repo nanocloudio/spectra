@@ -11,12 +11,8 @@
 #
 # WHY 1.87 AND NOT THE 1.81 FLOOR IN ../standards/lints.md §0. That standard
 # sets a floor, and these modules are already past it. `is_multiple_of` on the
-# integer types stabilised in 1.87 and is used in four files:
-#
-#   modules/app/codec/mod.rs        (3x, the heartbeat cadences)
-#   modules/app/hevc_decode/mod.rs  (2x)
-#   modules/app/hevc_probe/mod.rs   (1x)
-#   modules/common/hevc.rs          (1x, byte-alignment in the slice parser)
+# integer types stabilised in 1.87, and the modules use it throughout
+# `modules/app` and `modules/common` (alignment and whole-unit checks).
 #
 # Those replaced `x % n == 0` forms that clippy's own `manual_is_multiple_of`
 # demanded once `modules/**` started being linted at all — which is new: before

@@ -116,7 +116,9 @@ const DETECT_HEAD: u32 = 16;
 const BMP_HEADER_LEN: usize = 54;
 const IN_CHUNK: usize = 1024;
 const WRITE_CHUNK: usize = 1024;
-const EOF_TICKS: u32 = 200;
+/// How long the input must stay empty, with no hang-up, before the bytes
+/// gathered so far are taken as the whole file.
+const EOF_QUIET_MS: u32 = 200;
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq)]
@@ -214,13 +216,14 @@ pub struct ImageState {
     pub image_format: ImageFormat,
     /// Number of bytes in `last_err` (0 = no recorded error).
     pub(super) last_err_len: u8,
-    _pad1: u8,
+    /// The input has been empty, with no hang-up, since `quiet_since_ms`.
+    quiet: u8,
     /// Last decode-failure reason — sticky, surfaced via the parent's
     /// heartbeat so the rig telemetry sees the diagnosis even when
     /// log_net dropped the one-shot dev_log fired from inside
     /// `decode_buffer`.
     pub(super) last_err: [u8; 48],
-    quiet_ticks: u32,
+    quiet_since_ms: u32,
     /// Files decoded and fully drained (the parent's `streams` limit).
     pub files_done: u32,
 
@@ -262,7 +265,7 @@ pub unsafe fn image_init(
     s.pending_size = 0;
     s.pending_pos = 0;
     s.phase = Phase::Ingest;
-    s.quiet_ticks = 0;
+    s.quiet = 0;
     s.files_done = 0;
     // `image_format` is staged by the parent's `init_codec` BEFORE
     // `image_init` is called, so we leave it untouched here.
@@ -294,6 +297,33 @@ pub unsafe fn image_is_done(s: &ImageState) -> bool {
             && s.pending_pos >= s.pending_size)
 }
 
+/// The fields a step moves when it does work; the root steps the decoder
+/// again while the mark changes.
+pub fn image_wake_mark(s: &ImageState) -> u32 {
+    let mut m = s.phase as u32;
+    for v in [
+        s.encoded_used,
+        s.pending_pos,
+        s.pending_size,
+        s.header_pos,
+        u32::from(s.timing_pos),
+        s.anim.index,
+        s.files_done,
+    ] {
+        m = super::wake_mix(m, v);
+    }
+    m
+}
+
+/// Milliseconds from `now` until the quiet input is taken as the end of the
+/// file (0: due now), while the family waits on it.
+pub fn image_due_in_ms(s: &ImageState, now: u32) -> Option<u32> {
+    if s.phase != Phase::Ingest || s.encoded_used == 0 || s.quiet == 0 {
+        return None;
+    }
+    Some(EOF_QUIET_MS.saturating_sub(now.wrapping_sub(s.quiet_since_ms)))
+}
+
 // ── Step ──────────────────────────────────────────────────────────────────
 
 pub unsafe fn image_step(s: &mut ImageState) -> StepReturn {
@@ -311,7 +341,7 @@ pub unsafe fn image_step(s: &mut ImageState) -> StepReturn {
             let n = ((*s.syscalls).channel_read)(s.in_chan, scratch.as_mut_ptr(), scratch.len());
             if n > 0 {
                 s.encoded_used = 0;
-                s.quiet_ticks = 0;
+                s.quiet = 0;
                 s.phase = Phase::Ingest;
                 let nn = n as usize;
                 if reserve_encoded(s, nn) {
@@ -379,7 +409,7 @@ pub unsafe fn image_step(s: &mut ImageState) -> StepReturn {
             s.files_done = s.files_done.saturating_add(1);
             s.pending_pos = 0;
             s.encoded_used = 0;
-            s.quiet_ticks = 0;
+            s.quiet = 0;
             s.phase = Phase::Ingest;
             StepReturn::Continue
         }
@@ -425,7 +455,7 @@ pub unsafe fn image_step(s: &mut ImageState) -> StepReturn {
                     n,
                 );
                 s.encoded_used += n as u32;
-                s.quiet_ticks = 0;
+                s.quiet = 0;
 
                 // Re-sniff the format from the head of EVERY file, not just the
                 // first. A gallery is heterogeneous — the pi5 viewer serves BMP,
@@ -458,27 +488,28 @@ pub unsafe fn image_step(s: &mut ImageState) -> StepReturn {
             }
             // End of image. Two ways to know, and the order matters.
             //
-            // A latched HUP with the ring drained is a POSITIVE end-of-stream
-            // from the producer: the file is complete, decode it now. The
-            // video family has always done this; the image family did not,
-            // and paid for it twice. It sat through `EOF_TICKS` of scheduler
-            // time after every image it already had in full — and, worse, a
-            // producer that merely STALLED for that long (a network fetch
-            // hiccup mid-file) was indistinguishable from one that had
-            // finished, so the decoder would batch-decode a truncated file
-            // and land in `Phase::Error`.
+            // A latched HUP with the ring drained is a positive end of stream
+            // from the producer: the file is complete, decode it now. A
+            // producer that merely stalls must not be taken for one that has
+            // finished, or a truncated file is decoded and lands in
+            // `Phase::Error`.
             //
-            // The quiet-tick count stays as the fallback, because not every
-            // producer HUPs — a fixed-size local read may simply stop. It is
-            // now the second answer rather than the only one.
+            // Not every producer hangs up — a fixed-size local read may simply
+            // stop — so an input left empty for `EOF_QUIET_MS` is the second
+            // answer. The root arms a wake for it (`image_due_in_ms`).
             let poll = ((*s.syscalls).channel_poll)(s.in_chan, super::POLL_IN | super::POLL_HUP);
             let ended = (poll as u32) & super::POLL_HUP != 0 && (poll as u32) & super::POLL_IN == 0;
             if !ended {
-                s.quiet_ticks = s.quiet_ticks.saturating_add(1);
-                if s.quiet_ticks < EOF_TICKS {
+                let now = super::dev_millis(&*s.syscalls) as u32;
+                if s.quiet == 0 {
+                    s.quiet = 1;
+                    s.quiet_since_ms = now;
+                }
+                if now.wrapping_sub(s.quiet_since_ms) < EOF_QUIET_MS {
                     return StepReturn::Continue;
                 }
             }
+            s.quiet = 0;
             if !decode_buffer(s) {
                 anim_release(s);
                 s.phase = Phase::Error;

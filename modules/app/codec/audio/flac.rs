@@ -35,7 +35,7 @@ use super::abi::contracts::audio_sample::format;
 use super::abi::SyscallTable;
 use super::flac_dec as fd;
 use super::{dev_log, drain_pending, track_pending, POLL_HUP, POLL_IN};
-use fluxor_rt::StepReturn;
+use fluxor_rt::{dev_wake_self, StepReturn};
 
 // ============================================================================
 // Constants
@@ -469,8 +469,9 @@ unsafe fn truncated(s: &mut FlacState, sys: &SyscallTable) {
 
 /// Look for the next good frame in the buffer, scan it within `budget`
 /// work units — resuming a scan an earlier step began — and, once it is
-/// whole and its CRC holds, start decoding it.
-unsafe fn find_frame(s: &mut FlacState, sys: &SyscallTable, budget: &mut u32) {
+/// whole and its CRC holds, start decoding it. True when the budget ran out
+/// with the scan unfinished.
+unsafe fn find_frame(s: &mut FlacState, sys: &SyscallTable, budget: &mut u32) -> bool {
     for _ in 0..CANDIDATE_BUDGET {
         let held =
             core::slice::from_raw_parts(s.buf.add(s.start as usize), (s.end - s.start) as usize);
@@ -486,12 +487,15 @@ unsafe fn find_frame(s: &mut FlacState, sys: &SyscallTable, budget: &mut u32) {
                 None => {
                     let keep = u32::from(look.last() == Some(&0xFF));
                     s.start += look.len() as u32 - keep;
-                    return;
+                    return false;
                 }
             }
             let h = match fd::parse_frame_header(held) {
                 Ok(h) => h,
-                Err(fd::Error::NeedMore) => return truncated(s, sys),
+                Err(fd::Error::NeedMore) => {
+                    truncated(s, sys);
+                    return false;
+                }
                 // A false sync, most likely: not counted as a bad frame.
                 Err(_) => {
                     drop_candidate(s, sys, false);
@@ -521,13 +525,14 @@ unsafe fn find_frame(s: &mut FlacState, sys: &SyscallTable, budget: &mut u32) {
                 s.strategy = s.cand_strategy;
                 s.decoding = 1;
                 s.frame_len = layout.len as u32;
-                return;
+                return false;
             }
             // Out of budget: the scan resumes next step.
-            Ok(None) => return,
+            Ok(None) => return true,
             Err(fd::Error::NeedMore) => {
                 if s.eof != 0 {
-                    return truncated(s, sys);
+                    truncated(s, sys);
+                    return false;
                 }
                 if s.start == 0 && s.end == s.cap && !grow(s, sys) {
                     // Larger than any frame this stream can have.
@@ -535,7 +540,7 @@ unsafe fn find_frame(s: &mut FlacState, sys: &SyscallTable, budget: &mut u32) {
                     continue;
                 }
                 // The scan resumes when more of the frame is held.
-                return;
+                return false;
             }
             Err(_) => {
                 drop_candidate(s, sys, true);
@@ -543,6 +548,8 @@ unsafe fn find_frame(s: &mut FlacState, sys: &SyscallTable, budget: &mut u32) {
             }
         }
     }
+    // Every candidate this step may try was tried.
+    true
 }
 
 /// Decode the next stretch of the current frame, within `budget` work
@@ -621,8 +628,12 @@ pub unsafe fn flac_step(s: &mut FlacState) -> StepReturn {
         // A step scans or decodes, never both, so each budget bounds it.
         refill(s, sys);
         let mut budget = SCAN_BUDGET;
-        find_frame(s, sys, &mut budget);
+        let bounded = find_frame(s, sys, &mut budget);
         s.last_work = SCAN_BUDGET - budget;
+        if bounded {
+            // The scan stopped at its bound with the frame unfinished.
+            dev_wake_self(sys);
+        }
         return StepReturn::Continue;
     }
 
@@ -633,5 +644,31 @@ pub unsafe fn flac_step(s: &mut FlacState) -> StepReturn {
         let written = (sys.channel_write)(s.out_chan, s.out_buf.as_ptr(), out_len);
         track_pending(written, out_len, &mut s.pending_out, &mut s.pending_offset);
     }
+    if s.decoding != 0 && s.pending_out == 0 {
+        // The decode stopped at its bound with the frame unfinished.
+        dev_wake_self(sys);
+    }
     StepReturn::Continue
+}
+
+/// The fields a step moves when it does work; the root steps the decoder
+/// again while the mark changes.
+pub fn flac_wake_mark(s: &FlacState) -> u32 {
+    let mut m = s.phase as u32;
+    for v in [
+        u32::from(s.rate_sent),
+        u32::from(s.decoding),
+        u32::from(s.scanning),
+        u32::from(s.eof),
+        s.skip,
+        u32::from(s.head_len),
+        u32::from(s.pending_out),
+        u32::from(s.pending_offset),
+        s.start,
+        s.end,
+        s.emitted as u32,
+    ] {
+        m = super::super::wake_mix(m, v);
+    }
+    m
 }

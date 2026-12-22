@@ -3224,6 +3224,26 @@ fn decode_scalefactors_lsf(s: &mut Mp3State, gr: usize, ch: usize, reader: &mut 
 // Section 15: Codec API
 // ============================================================================
 
+/// The fields a step moves when it does work; the root steps the decoder
+/// again while the mark changes.
+pub fn mp3_wake_mark(s: &Mp3State) -> u32 {
+    let mut m = s.phase as u32;
+    for v in [
+        s.id3_skip,
+        u32::from(s.io_off),
+        u32::from(s.io_len),
+        s.frame_pos as u32,
+        s.frame_size as u32,
+        u32::from(s.out_pos),
+        u32::from(s.out_len),
+        s.last_sent_rate,
+        s.frame_count,
+    ] {
+        m = super::super::wake_mix(m, v);
+    }
+    m
+}
+
 pub unsafe fn mp3_init(
     s: &mut Mp3State,
     syscalls: *const SyscallTable,

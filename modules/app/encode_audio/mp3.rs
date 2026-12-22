@@ -500,6 +500,19 @@ fn finish(m: &mut Side) -> bool {
     full_scan
 }
 
+/// After a terminal fault: discard what input there is, then wait for more
+/// (a write wakes the module, and a read that leaves bytes unread is owed a
+/// pass) or, once the producer has hung up and nothing is left, finish.
+unsafe fn discard_step(s: &mut EncodeAudioState) -> StepReturn {
+    // [spec r05 §2.2]
+    let sys = &*s.syscalls;
+    let n = (sys.channel_read)(s.pcm_in, s.mp3.in_buf.as_mut_ptr(), IN_BUF);
+    if n <= 0 && stream_status(sys, s.pcm_in) != StreamStatus::Open {
+        return StepReturn::Done;
+    }
+    StepReturn::Continue
+}
+
 /// `module_step` for `codec = mp3`.
 ///
 /// # Safety
@@ -507,12 +520,7 @@ fn finish(m: &mut Side) -> bool {
 pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
     let sys = &*s.syscalls;
     if s.mp3.failed {
-        // Discard input to its end, then stop [spec r05 §2.2].
-        let n = (sys.channel_read)(s.pcm_in, s.mp3.in_buf.as_mut_ptr(), IN_BUF);
-        if n <= 0 && stream_status(sys, s.pcm_in) != StreamStatus::Open {
-            return StepReturn::Done;
-        }
-        return StepReturn::Continue;
+        return discard_step(s);
     }
     for _ in 0..IO_PASSES {
         drain_all(s);
@@ -560,7 +568,7 @@ pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
             m.in_len = 0;
         }
         if check_failed(s) {
-            return StepReturn::Continue;
+            return discard_step(s);
         }
         log_events(s);
         if s.mp3.hung_up || s.mp3.enc().input_ended() || s.mp3.enc().room() == 0 {
@@ -572,7 +580,7 @@ pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
         match read_record(s) {
             Read::Took => {
                 if check_failed(s) {
-                    return StepReturn::Continue;
+                    return discard_step(s);
                 }
                 log_events(s);
             }
@@ -580,7 +588,7 @@ pub(super) unsafe fn step(s: &mut EncodeAudioState) -> StepReturn {
                 s.mp3.hung_up = true;
                 s.mp3.enc().end_input();
                 if check_failed(s) {
-                    return StepReturn::Continue;
+                    return discard_step(s);
                 }
                 log_events(s);
             }

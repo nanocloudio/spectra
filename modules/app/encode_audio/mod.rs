@@ -702,18 +702,27 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 }
 
+/// After a terminal fault: discard what input there is, then wait for more
+/// (a write wakes the module, and a read that leaves bytes unread is owed a
+/// pass) or, once the producer has hung up and nothing is left, finish.
+#[cfg(feature = "wav")]
+unsafe fn discard_step(s: &mut EncodeAudioState) -> StepReturn {
+    // [spec r01 §1.6]
+    let sys = &*s.syscalls;
+    let n = (sys.channel_read)(s.pcm_in, s.in_buf.as_mut_ptr(), IN_BUF);
+    if n <= 0 && stream_status(sys, s.pcm_in) != StreamStatus::Open {
+        return StepReturn::Done;
+    }
+    StepReturn::Continue
+}
+
 /// `module_step` for `codec = wav`.
 #[cfg(feature = "wav")]
 unsafe fn step_wav(s: &mut EncodeAudioState) -> StepReturn {
     unsafe {
         let sys = &*s.syscalls;
         if s.failed {
-            // Discard input to its end, then stop [spec r01 §1.6].
-            let n = (sys.channel_read)(s.pcm_in, s.in_buf.as_mut_ptr(), IN_BUF);
-            if n <= 0 && stream_status(sys, s.pcm_in) != StreamStatus::Open {
-                return StepReturn::Done;
-            }
-            return StepReturn::Continue;
+            return discard_step(s);
         }
 
         for _ in 0..STEP_BUDGET {
@@ -745,7 +754,7 @@ unsafe fn step_wav(s: &mut EncodeAudioState) -> StepReturn {
                             wav_enc::Error::Param => Fault::Param,
                         };
                         fail(s, f);
-                        return StepReturn::Continue;
+                        return discard_step(s);
                     }
                     // A `stop` rate change may have ended the input.
                     log_events(s);

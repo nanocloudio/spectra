@@ -227,26 +227,24 @@ const ADTS_HEADER: usize = 7;
 /// an ADTS frame can hold is 8191 bytes including its header.
 const AAC_UNIT_MAX: usize = 8191 - ADTS_HEADER;
 
-/// Number of consecutive scheduler ticks with `POLL_IN` clear and
-/// `POLL_HUP` set that the decoder waits before resetting to format-
-/// detection mode. Sized to cover the codec emitting at most one
-/// full AAC frame's PCM out of its internal output buffer
-/// (1024 stereo i16 = 4096 B, emitted in one channel_write per tick
-/// in the current AAC IO_BUF_SIZE) plus a small safety margin.
-const HUP_QUIESCE_TICKS: u16 = 64;
+/// How long the audio decoder must write nothing, after its input has hung
+/// up and drained, before it is reset to format detection: time for it to
+/// emit the PCM it still holds (one AAC frame's 4096 B, or an MP3 granule
+/// pair) with a margin.
+const QUIET_MS: u32 = 64;
 
 /// Room on `audio` that holds any audio decoder's largest single write: an
 /// MP3 granule pair, 1152 stereo s16 frames.
 const QUIET_ROOM: i32 = 1152 * 4;
 
-/// What an idle tick with `QUIET_ROOM` free counts towards the quiesce
-/// limit; an idle tick with less room counts 1. A small ring may hold a
-/// decoder's whole write back, so its evidence is weaker and the wait longer.
-const QUIET_STRONG: u16 = 16;
+/// The quiesce window while `audio` has less than `QUIET_ROOM` free. A small
+/// ring may hold a decoder's whole write back, so an idle decoder is weaker
+/// evidence and the wait is longer.
+const QUIET_CROWDED_MS: u32 = QUIET_MS * 16;
 
-/// The quiesce limit: `HUP_QUIESCE_TICKS` idle ticks with room, or 16 times
-/// as many without.
-const QUIET_LIMIT: u16 = HUP_QUIESCE_TICKS * QUIET_STRONG;
+/// Period of the `[dec] hb` heartbeat (and the family heartbeats with it).
+/// The audio rig scenario passes on that line, so its window is always armed.
+const HEARTBEAT_MS: u32 = 5000;
 
 // Per-feature state-union terms. A disabled feature contributes 0, so
 // the union — and therefore every instance's state footprint — shrinks
@@ -348,27 +346,24 @@ struct DecoderState {
     detect_len: u8,
     /// Consecutive empty reads (for stream-end detection)
     empty_reads: u8,
-    /// Consecutive ticks observed with `HUP set & POLL_IN clear` since
-    /// the upstream signalled EOF. Reset is deferred until this counter
-    /// reaches `HUP_QUIESCE_TICKS` so the codec gets a chance to finish
-    /// emitting any PCM that was already decoded but hadn't been
-    /// channel_write'd to its consumer yet. Without this delay, the
-    /// browser harness lost ~250 ms of audio (last 2 notes of the
-    /// 8-note scale) because `host_browser_fetch` HUPs as soon as the
-    /// response body is fully drained — even though the channel ring
-    /// still had ~10 AAC frames buffered for the codec to decode.
+    /// The quiesce window is open: the input has hung up and drained and the
+    /// decoder has written nothing since `quiet_since_ms`. The reset waits
+    /// for the window (`QUIET_MS`, or `QUIET_CROWDED_MS` on a crowded
+    /// `audio`) so the codec emits the PCM it has decoded but not yet
+    /// written; `host_browser_fetch` hangs up as soon as the response body
+    /// is drained, with AAC frames still buffered for the codec to decode.
     ///
-    /// Only ticks on which the decoder wrote nothing count (see
-    /// `observe_audio`), so a decoder held up by a slow consumer keeps the
-    /// tail it has not decoded yet.
-    hup_quiet_ticks: u16,
-    /// Tick counter for the per-codec heartbeat (every 5000 ticks).
-    /// Drives the `[img] decoded (heartbeat)` re-emit + the sticky
-    /// `last_err` replay, both of which exist because a one-shot
-    /// dev_log from inside `decode_buffer` can be lost in the
-    /// early-boot log ring before log_net's UDP stream is fully
-    /// draining.
-    tick_count: u32,
+    /// A write restarts the window (see `observe_audio`), so a decoder held
+    /// up by a slow consumer keeps the tail it has not decoded yet.
+    quiet: u8,
+    _pad_q: u8,
+    quiet_since_ms: u32,
+    /// When the next heartbeat is due: the `[dec] hb` line, the
+    /// `[img] decoded (heartbeat)` re-emit and, while telemetry is
+    /// collected, the sticky `last_err` replay and the video line. The
+    /// image lines repeat because a one-shot `dev_log` from inside
+    /// `decode_buffer` can land before a log reader attaches.
+    heartbeat_at_ms: u32,
     /// Header accumulation buffer for format detection
     detect_buf: [u8; DETECT_BUF_SIZE],
     /// IO buffer used during detection phase
@@ -645,7 +640,7 @@ unsafe fn reset_to_detect(s: &mut DecoderState) {
     s.format = FMT_DETECTING;
     s.detect_len = 0;
     s.empty_reads = 0;
-    s.hup_quiet_ticks = 0;
+    s.quiet = 0;
     s.audio_idle = 0;
     // Zero the codec state
     __aeabi_memclr(s.codec.0.as_mut_ptr(), CODEC_STATE_SIZE);
@@ -1076,7 +1071,7 @@ unsafe fn pump_records(s: &mut DecoderState) {
 
 /// One step of a record-fed module: pump records, then run the bound decoder
 /// and release it once its stream has ended and drained.
-unsafe fn step_records(s: &mut DecoderState) -> StepReturn {
+unsafe fn step_records(s: &mut DecoderState, now: u32) -> StepReturn {
     pump_records(s);
     match s.format {
         #[cfg(feature = "h264")]
@@ -1094,7 +1089,7 @@ unsafe fn step_records(s: &mut DecoderState) -> StepReturn {
         #[cfg(feature = "mp3")]
         FMT_MP3 => {
             let r = observe_audio(s, |s| audio::mp3::mp3_step(s.mp3()));
-            if finish_audio_record_stream(s) && stream_ended(s) {
+            if finish_audio_record_stream(s, now) && stream_ended(s) {
                 return StepReturn::Done;
             }
             r
@@ -1102,7 +1097,7 @@ unsafe fn step_records(s: &mut DecoderState) -> StepReturn {
         #[cfg(feature = "aac")]
         FMT_AAC => {
             let r = observe_audio(s, |s| aac_step_stated(s));
-            if finish_audio_record_stream(s) && stream_ended(s) {
+            if finish_audio_record_stream(s, now) && stream_ended(s) {
                 return StepReturn::Done;
             }
             r
@@ -1130,26 +1125,37 @@ unsafe fn observe_audio<F: FnOnce(&mut DecoderState) -> StepReturn>(
     r
 }
 
-/// Count one tick of the quiesce window after the input has ended; true
-/// once the decoder has been idle long enough to hold nothing more.
-unsafe fn quiet_tick(s: &mut DecoderState) -> bool {
-    s.hup_quiet_ticks = match s.audio_idle {
-        2 => s.hup_quiet_ticks.saturating_add(QUIET_STRONG),
-        1 => s.hup_quiet_ticks.saturating_add(1),
-        _ => 0,
-    };
-    s.hup_quiet_ticks >= QUIET_LIMIT
+/// The quiesce window in force: shorter while `audio` has room for any
+/// decoder's largest write.
+fn quiet_window(s: &DecoderState) -> u32 {
+    if s.audio_idle == 1 {
+        QUIET_CROWDED_MS
+    } else {
+        QUIET_MS
+    }
+}
+
+/// One look at the quiesce window after the input has ended; true once the
+/// decoder has written nothing for the window, so it holds nothing more. A
+/// decoder that wrote restarts the window.
+fn quiet_elapsed(s: &mut DecoderState, now: u32) -> bool {
+    if s.quiet == 0 || s.audio_idle == 0 {
+        s.quiet = 1;
+        s.quiet_since_ms = now;
+        return false;
+    }
+    now.wrapping_sub(s.quiet_since_ms) >= quiet_window(s)
 }
 
 /// An audio stream that ended and drained is given the same quiesce window
 /// as a hung-up channel, so the decoder emits the PCM it still holds. True
 /// when the stream is closed: one stream toward `streams`.
-unsafe fn finish_audio_record_stream(s: &mut DecoderState) -> bool {
+unsafe fn finish_audio_record_stream(s: &mut DecoderState, now: u32) -> bool {
     if !s.fifo.ended_and_drained() {
-        s.hup_quiet_ticks = 0;
+        s.quiet = 0;
         return false;
     }
-    if quiet_tick(s) {
+    if quiet_elapsed(s, now) {
         dev_log(s.sys(), 3, b"[dec] es done".as_ptr(), 13);
         close_record_stream(s);
         return true;
@@ -1247,6 +1253,7 @@ pub unsafe extern "C" fn module_new(
         s.format = FMT_DETECTING;
         s.detect_len = 0;
         s.empty_reads = 0;
+        s.heartbeat_at_ms = (dev_millis(&*s.syscalls) as u32).wrapping_add(HEARTBEAT_MS);
 
         // Exactly one way in: `encoded` bytes, or a record stream on
         // `audio_in` (in[1]) or `video_in` (in[2]).
@@ -1290,243 +1297,339 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.syscalls.is_null() {
             return StepReturn::error(-1);
         }
+        let now_ms = dev_millis(s.sys());
+        let now = now_ms as u32;
+        heartbeat(s, now);
+        let mark = wake_mark(s);
+        let r = step_codec(s, now);
+        arm_wake(s, r, mark, now_ms)
+    }
+}
 
-        // Once-per-heartbeat re-emit of `[img] decoded` while the
-        // image path holds a successfully-decoded frame
-        // (Phase::Decoded or Phase::Draining — NOT Phase::Error
-        // which would be a false positive). The one-shot log fired
-        // inside `decode_buffer` can be lost in the early-boot log
-        // ring if it lands before log_net's UDP stream is fully
-        // draining — same pattern fat32/nvme use for their `init=`
-        // / `st=` heartbeats so a viewer connecting mid-run still
-        // sees the proof line.
-        s.tick_count = s.tick_count.wrapping_add(1);
-        // Liveness heartbeat, unconditional on format: the image/video
-        // heartbeats below only speak once a format is committed, so a
-        // codec stuck in DETECTING — or one whose one-shot "[dec] xxx"
-        // line was lost in the pre-net boot window — is indistinguishable
-        // from a dead module in UDP telemetry. One log line per ~5000
-        // ticks names the detected format byte.
-        if s.tick_count.is_multiple_of(5000) {
-            // One digit for tags 0–9 (unchanged), two from FMT_QOI (10) on.
-            let mut msg = *b"[dec] hb fmt=00";
-            let len = if s.format < 10 {
-                msg[13] = b'0' + s.format;
-                14
-            } else {
-                msg[13] = b'0' + (s.format / 10) % 10;
-                msg[14] = b'0' + s.format % 10;
-                15
-            };
-            dev_log(s.sys(), 3, msg.as_ptr(), len);
+/// Emit the heartbeat lines when they are due.
+///
+/// `[dec] hb fmt=N` is unconditional on format: the family heartbeats only
+/// speak once a format is committed, so a codec stuck in DETECTING is
+/// otherwise indistinguishable from a dead module in UDP telemetry.
+/// `[img] decoded (heartbeat)` repeats the one-shot `[img] decoded` while the
+/// image path holds a decoded frame (`Phase::Decoded` or `Phase::Draining`,
+/// not `Phase::Error`). Both are read by rig scenarios. The video line and
+/// the sticky decode-error replay are diagnostics, emitted only while
+/// telemetry is collected.
+unsafe fn heartbeat(s: &mut DecoderState, now: u32) {
+    if (now.wrapping_sub(s.heartbeat_at_ms) as i32) < 0 {
+        return;
+    }
+    s.heartbeat_at_ms = now.wrapping_add(HEARTBEAT_MS);
+    // One digit for tags 0–9, two from FMT_QOI (10) on.
+    let mut msg = *b"[dec] hb fmt=00";
+    let len = if s.format < 10 {
+        msg[13] = b'0' + s.format;
+        14
+    } else {
+        msg[13] = b'0' + (s.format / 10) % 10;
+        msg[14] = b'0' + s.format % 10;
+        15
+    };
+    dev_log(s.sys(), 3, msg.as_ptr(), len);
+    let diagnostics = dev_telemetry_enabled(s.sys());
+    // Frames out + ES fill + phase, so a wedged hop is identifiable from one
+    // line without instrumenting the peer modules.
+    #[cfg(feature = "h264")]
+    if diagnostics && is_video_format(s.format) {
+        let mkv = &*(s.codec.0.as_ptr() as *const video::MkvH264State);
+        video::mkv_heartbeat(mkv, s.sys());
+    }
+    #[cfg(feature = "image")]
+    if is_image_format(s.format) {
+        let img = &*(s.codec.0.as_ptr() as *const image::ImageState);
+        let ph = img.phase as u32;
+        if ph == image::Phase::Decoded as u32 || ph == image::Phase::Draining as u32 {
+            let msg = b"[img] decoded (heartbeat)";
+            dev_log(s.sys(), 3, msg.as_ptr(), msg.len());
         }
-        // Video-path heartbeat: frames out + ES fill + phase, so a
-        // wedged hop is identifiable from one log line without
-        // instrumenting the peer modules.
-        #[cfg(feature = "h264")]
-        if s.tick_count.is_multiple_of(5000) && is_video_format(s.format) {
-            let mkv = &*(s.codec.0.as_ptr() as *const video::MkvH264State);
-            video::mkv_heartbeat(mkv, s.sys());
+        // Format decoders write the reason for a failure into `last_err`;
+        // replaying it puts the diagnosis in front of a reader that attached
+        // after the one-shot line.
+        if diagnostics && img.last_err_len > 0 {
+            dev_log(s.sys(), 3, img.last_err.as_ptr(), img.last_err_len as usize);
         }
+    }
+    #[cfg(not(any(feature = "image", feature = "h264")))]
+    let _ = diagnostics;
+}
+
+/// What a step changes when it does work: the root's own staging and the
+/// active decoder's position. A step that moved it is followed by another
+/// (`arm_wake`), until one finds nothing to do.
+unsafe fn wake_mark(s: &mut DecoderState) -> u32 {
+    let mut m = u32::from(s.format);
+    for v in [
+        u32::from(s.detect_len),
+        u32::from(s.rec_carry_len),
+        u32::from(s.rec_ok),
+        u32::from(s.rec_in_unit),
+        u32::from(s.aac_unit_len),
+        s.aac_rate_pending,
+        s.fifo.free() as u32,
+        s.streams_done,
+    ] {
+        m = wake_mix(m, v);
+    }
+    let family = match s.format {
+        #[cfg(feature = "wav")]
+        FMT_WAV => audio::wav::wav_wake_mark(s.wav()),
+        #[cfg(feature = "mp3")]
+        FMT_MP3 => audio::mp3::mp3_wake_mark(s.mp3()),
+        #[cfg(feature = "aac")]
+        FMT_AAC => audio::aac::aac_wake_mark(s.aac()),
+        #[cfg(feature = "flac")]
+        FMT_FLAC => audio::flac::flac_wake_mark(s.flac()),
         #[cfg(feature = "image")]
-        if s.tick_count.is_multiple_of(5000) && is_image_format(s.format) {
-            let img = &*(s.codec.0.as_ptr() as *const image::ImageState);
-            let ph = img.phase as u32;
-            if ph == image::Phase::Decoded as u32 || ph == image::Phase::Draining as u32 {
-                let msg = b"[img] decoded (heartbeat)";
-                dev_log(s.sys(), 3, msg.as_ptr(), msg.len());
-            }
-            // Sticky error replay: format decoders write the reason
-            // into `last_err` on every failure path. Surface it once
-            // per heartbeat so the rig telemetry sees the diagnosis
-            // even when the one-shot dev_log from inside
-            // `decode_buffer` was dropped by log_net at boot.
-            if img.last_err_len > 0 {
-                dev_log(s.sys(), 3, img.last_err.as_ptr(), img.last_err_len as usize);
-            }
+        FMT_BMP | FMT_GIF | FMT_PNG | FMT_JPEG | FMT_QOI => image::image_wake_mark(s.img()),
+        #[cfg(feature = "h264")]
+        FMT_MKV | FMT_ES_H264 => video::mkv_wake_mark(s.mkv()),
+        _ => 0,
+    };
+    wake_mix(m, family)
+}
+
+/// Fold one value into a wake mark.
+#[inline(always)]
+pub fn wake_mix(mark: u32, v: u32) -> u32 {
+    mark.rotate_left(5) ^ v
+}
+
+/// Arm what wakes the codec after a step that answered `r`. A step that did
+/// work is followed by another next pass; otherwise the earliest clock
+/// deadline is armed: the heartbeat, the quiesce window, and the active
+/// family's own (an image's end-of-file quiet, a video picture's
+/// presentation time). Inputs, drained outputs and hang-ups wake it too.
+unsafe fn arm_wake(s: &mut DecoderState, r: StepReturn, mark: u32, now_ms: u64) -> StepReturn {
+    if r != StepReturn::Continue {
+        return r;
+    }
+    if wake_mark(s) != mark {
+        dev_wake_self(s.sys());
+        return r;
+    }
+    let now = now_ms as u32;
+    let mut due = s.heartbeat_at_ms.wrapping_sub(now);
+    if (due as i32) < 0 {
+        due = 0;
+    }
+    if s.quiet != 0 {
+        due = due.min(quiet_window(s).saturating_sub(now.wrapping_sub(s.quiet_since_ms)));
+    }
+    if let Some(d) = family_due_in_ms(s, now_ms) {
+        due = due.min(d);
+    }
+    if due == 0 {
+        dev_wake_self(s.sys());
+    } else {
+        dev_wake_in(s.sys(), due.saturating_mul(1000));
+    }
+    r
+}
+
+/// The active family's own clock deadline, while it waits on one.
+unsafe fn family_due_in_ms(s: &mut DecoderState, now_ms: u64) -> Option<u32> {
+    #[cfg(feature = "image")]
+    if is_image_format(s.format) {
+        return image::image_due_in_ms(s.img(), now_ms as u32);
+    }
+    #[cfg(feature = "h264")]
+    if is_video_format(s.format) {
+        return video::mkv_due_in_ms(s.mkv(), now_ms);
+    }
+    #[cfg(not(any(feature = "image", feature = "h264")))]
+    let _ = (s, now_ms);
+    None
+}
+
+/// One step of the codec: the record pump, format detection, or the active
+/// decoder, with the end-of-stream resets around it.
+unsafe fn step_codec(s: &mut DecoderState, now: u32) -> StepReturn {
+    if s.rec_chan >= 0 {
+        return step_records(s, now);
+    }
+
+    // ----------------------------------------------------------------
+    // Format detection phase
+    // ----------------------------------------------------------------
+    if s.format == FMT_DETECTING {
+        let sys = s.sys();
+        // Ack a pending stream-boundary HUP iff the ring is
+        // empty. Bank waits on HUP-clear before writing the next
+        // file, so the consumer side must release it here.
+        // Flushing while bytes are queued would drop the start
+        // of the new stream — those bytes are what we need to
+        // run detection against.
+        let poll = (sys.channel_poll)(s.in_chan, POLL_IN | POLL_HUP);
+        let has_hup = (poll as u32) & POLL_HUP != 0;
+        let has_in = (poll as u32) & POLL_IN != 0;
+        if has_hup && !has_in {
+            dev_channel_flush(sys, s.in_chan);
+            return StepReturn::Continue;
         }
-
-        if s.rec_chan >= 0 {
-            return step_records(s);
-        }
-
-        // ----------------------------------------------------------------
-        // Format detection phase
-        // ----------------------------------------------------------------
-        if s.format == FMT_DETECTING {
-            let sys = s.sys();
-            // Ack a pending stream-boundary HUP iff the ring is
-            // empty. Bank waits on HUP-clear before writing the next
-            // file, so the consumer side must release it here.
-            // Flushing while bytes are queued would drop the start
-            // of the new stream — those bytes are what we need to
-            // run detection against.
-            let poll = (sys.channel_poll)(s.in_chan, POLL_IN | POLL_HUP);
-            let has_hup = (poll as u32) & POLL_HUP != 0;
-            let has_in = (poll as u32) & POLL_IN != 0;
-            if has_hup && !has_in {
-                dev_channel_flush(sys, s.in_chan);
-                return StepReturn::Continue;
-            }
-            if !has_in {
-                return StepReturn::Continue;
-            }
-
-            // Read bytes into detect_buf
-            let space = DETECT_BUF_SIZE - (s.detect_len as usize);
-            if space == 0 {
-                // Shouldn't happen — detect_format returns at 8 bytes
-                // Fallback to WAV
-                s.format = FMT_WAV;
-                init_codec(s);
-                return StepReturn::Continue;
-            }
-
-            let to_read = if space > DETECT_IO_SIZE {
-                DETECT_IO_SIZE
-            } else {
-                space
-            };
-            let read = (sys.channel_read)(s.in_chan, s.detect_io.as_mut_ptr(), to_read);
-
-            if read <= 0 {
-                return StepReturn::Continue;
-            }
-
-            // Copy read bytes into detect_buf
-            let n = read as usize;
-            let offset = s.detect_len as usize;
-            let mut i: usize = 0;
-            while i < n && (offset + i) < DETECT_BUF_SIZE {
-                s.detect_buf[offset + i] = *s.detect_io.as_ptr().add(i);
-                i += 1;
-            }
-            s.detect_len += i as u8;
-
-            let fmt = detect_format(&s.detect_buf, s.detect_len);
-            if fmt != FMT_DETECTING {
-                s.format = fmt;
-                init_codec(s);
-                return StepReturn::Burst; // start decoding this tick
-            }
-
+        if !has_in {
             return StepReturn::Continue;
         }
 
-        // ----------------------------------------------------------------
-        // Active codec phase
-        // ----------------------------------------------------------------
-
-        // Audio sub-codecs: reset on upstream HUP. Image formats
-        // own their own EOF / drain / reset cycle inside
-        // the image family's phase machine — wiping their state here
-        // would tear down a 1 MiB RGB565 frame mid-drain (≈ 1000
-        // ticks at WRITE_CHUNK = 1024 B/tick).
-        // MKV: sub-codec signals Done (HUP + decoder flushed + all
-        // frames drained) — flush the boundary and re-arm detection
-        // so the next file can start.
-        #[cfg(feature = "h264")]
-        if s.format == FMT_MKV {
-            let mkv = &*(s.codec.0.as_ptr() as *const video::MkvH264State);
-            if video::mkv_is_done(mkv) {
-                let in_poll = ((*s.syscalls).channel_poll)(s.in_chan, POLL_IN);
-                let has_new = (in_poll as u32) & POLL_IN != 0;
-                let errored = mkv.phase == video::VPhase::Error;
-                // Done: reset immediately. Error: hold (heartbeat
-                // replays last_err) until fresh bytes arrive.
-                if !errored || has_new {
-                    dev_channel_flush(s.sys(), s.in_chan);
-                    if stream_ended(s) {
-                        return StepReturn::Done;
-                    }
-                    dev_log(s.sys(), 3, b"[dec] rst-mkv".as_ptr(), 13);
-                    reset_to_detect(s);
-                    return StepReturn::Continue;
-                }
-            }
+        // Read bytes into detect_buf
+        let space = DETECT_BUF_SIZE - (s.detect_len as usize);
+        if space == 0 {
+            // Shouldn't happen — detect_format returns at 8 bytes
+            // Fallback to WAV
+            s.format = FMT_WAV;
+            init_codec(s);
+            return StepReturn::Continue;
         }
 
-        if !owns_eof_cycle(s.format) {
-            let sys_ptr = s.syscalls;
-            let in_chan = s.in_chan;
-            let in_poll = ((*sys_ptr).channel_poll)(in_chan, POLL_IN | POLL_HUP);
-            let has_hup = (in_poll as u32) & POLL_HUP != 0;
-            let has_in = (in_poll as u32) & POLL_IN != 0;
+        let to_read = if space > DETECT_IO_SIZE {
+            DETECT_IO_SIZE
+        } else {
+            space
+        };
+        let read = (sys.channel_read)(s.in_chan, s.detect_io.as_mut_ptr(), to_read);
 
-            // Fast path: WAV has reached the header-declared
-            // `data_size` (FLAC: STREAMINFO's sample count) and upstream
-            // signalled HUP. The stream is
-            // over — reset and FLUSH. The FLUSH both drops any
-            // trailing junk (some WAV files carry metadata after
-            // the data chunk) and clears HUP so a HUP-gated producer
-            // can resume. MP3 / AAC don't expose a `sub_done`
-            // predicate and fall through to the quiesce path.
-            let sub_done = match s.format {
-                #[cfg(feature = "wav")]
-                FMT_WAV => audio::wav::wav_is_done(s.wav()),
-                #[cfg(feature = "flac")]
-                FMT_FLAC => audio::flac::flac_is_done(s.flac()),
-                _ => false,
-            };
-            if has_hup && sub_done {
-                dev_log(&*sys_ptr, 3, b"[dec] rst-adv".as_ptr(), 13);
+        if read <= 0 {
+            return StepReturn::Continue;
+        }
+
+        // Copy read bytes into detect_buf
+        let n = read as usize;
+        let offset = s.detect_len as usize;
+        let mut i: usize = 0;
+        while i < n && (offset + i) < DETECT_BUF_SIZE {
+            s.detect_buf[offset + i] = *s.detect_io.as_ptr().add(i);
+            i += 1;
+        }
+        s.detect_len += i as u8;
+
+        let fmt = detect_format(&s.detect_buf, s.detect_len);
+        if fmt != FMT_DETECTING {
+            s.format = fmt;
+            init_codec(s);
+            return StepReturn::Burst; // start decoding this tick
+        }
+
+        return StepReturn::Continue;
+    }
+
+    // ----------------------------------------------------------------
+    // Active codec phase
+    // ----------------------------------------------------------------
+
+    // Audio sub-codecs: reset on upstream HUP. Image formats
+    // own their own EOF / drain / reset cycle inside
+    // the image family's phase machine — wiping their state here
+    // would tear down a 1 MiB RGB565 frame mid-drain (≈ 1000
+    // ticks at WRITE_CHUNK = 1024 B/tick).
+    // MKV: sub-codec signals Done (HUP + decoder flushed + all
+    // frames drained) — flush the boundary and re-arm detection
+    // so the next file can start.
+    #[cfg(feature = "h264")]
+    if s.format == FMT_MKV {
+        let mkv = &*(s.codec.0.as_ptr() as *const video::MkvH264State);
+        if video::mkv_is_done(mkv) {
+            let in_poll = ((*s.syscalls).channel_poll)(s.in_chan, POLL_IN);
+            let has_new = (in_poll as u32) & POLL_IN != 0;
+            let errored = mkv.phase == video::VPhase::Error;
+            // Done: reset immediately. Error: hold (heartbeat
+            // replays last_err) until fresh bytes arrive.
+            if !errored || has_new {
+                dev_channel_flush(s.sys(), s.in_chan);
+                if stream_ended(s) {
+                    return StepReturn::Done;
+                }
+                dev_log(s.sys(), 3, b"[dec] rst-mkv".as_ptr(), 13);
+                reset_to_detect(s);
+                return StepReturn::Continue;
+            }
+        }
+    }
+
+    if !owns_eof_cycle(s.format) {
+        let sys_ptr = s.syscalls;
+        let in_chan = s.in_chan;
+        let in_poll = ((*sys_ptr).channel_poll)(in_chan, POLL_IN | POLL_HUP);
+        let has_hup = (in_poll as u32) & POLL_HUP != 0;
+        let has_in = (in_poll as u32) & POLL_IN != 0;
+
+        // Fast path: WAV has reached the header-declared
+        // `data_size` (FLAC: STREAMINFO's sample count) and upstream
+        // signalled HUP. The stream is
+        // over — reset and FLUSH. The FLUSH both drops any
+        // trailing junk (some WAV files carry metadata after
+        // the data chunk) and clears HUP so a HUP-gated producer
+        // can resume. MP3 / AAC don't expose a `sub_done`
+        // predicate and fall through to the quiesce path.
+        let sub_done = match s.format {
+            #[cfg(feature = "wav")]
+            FMT_WAV => audio::wav::wav_is_done(s.wav()),
+            #[cfg(feature = "flac")]
+            FMT_FLAC => audio::flac::flac_is_done(s.flac()),
+            _ => false,
+        };
+        if has_hup && sub_done {
+            dev_log(&*sys_ptr, 3, b"[dec] rst-adv".as_ptr(), 13);
+            dev_channel_flush(&*sys_ptr, in_chan);
+            if stream_ended(s) {
+                return StepReturn::Done;
+            }
+            reset_to_detect(s);
+            return StepReturn::Continue;
+        }
+
+        // Quiesce path: HUP is set and the ring has drained.
+        // Wait for the sub-codec to stay idle (`quiet_elapsed`) so it can
+        // flush its internal output (the wasm fetch consumer drops the
+        // last 250 ms of audio without it, and a slow consumer holding
+        // the decoder back would lose the undecoded tail), then FLUSH +
+        // reset.
+        if has_hup && !has_in {
+            if quiet_elapsed(s, now) {
                 dev_channel_flush(&*sys_ptr, in_chan);
                 if stream_ended(s) {
                     return StepReturn::Done;
                 }
+                dev_log(&*sys_ptr, 3, b"[dec] rst".as_ptr(), 9);
                 reset_to_detect(s);
                 return StepReturn::Continue;
             }
-
-            // Quiesce path: HUP is set and the ring has drained.
-            // Wait for the sub-codec to stay idle (`quiet_tick`) so it can
-            // flush its internal output (the wasm fetch consumer drops the
-            // last 250 ms of audio without it, and a slow consumer holding
-            // the decoder back would lose the undecoded tail), then FLUSH +
-            // reset.
-            if has_hup && !has_in {
-                if quiet_tick(s) {
-                    dev_channel_flush(&*sys_ptr, in_chan);
-                    if stream_ended(s) {
-                        return StepReturn::Done;
-                    }
-                    dev_log(&*sys_ptr, 3, b"[dec] rst".as_ptr(), 9);
-                    reset_to_detect(s);
-                    return StepReturn::Continue;
-                }
-            } else {
-                // Fresh input or HUP-cleared — restart the window.
-                s.hup_quiet_ticks = 0;
-            }
+        } else {
+            // Fresh input or HUP-cleared — close the window.
+            s.quiet = 0;
         }
+    }
 
-        // Dispatch to detected codec's step function
-        match s.format {
-            #[cfg(feature = "wav")]
-            FMT_WAV => observe_audio(s, |s| audio::wav::wav_step(s.wav())),
-            #[cfg(feature = "mp3")]
-            FMT_MP3 => observe_audio(s, |s| audio::mp3::mp3_step(s.mp3())),
-            #[cfg(feature = "aac")]
-            FMT_AAC => observe_audio(s, |s| aac_step_stated(s)),
-            #[cfg(feature = "flac")]
-            FMT_FLAC => observe_audio(s, |s| audio::flac::flac_step(s.flac())),
-            #[cfg(feature = "image")]
-            FMT_BMP | FMT_GIF | FMT_PNG | FMT_JPEG | FMT_QOI => {
-                let r = image::image_step(s.img());
-                // The image family runs its own end-of-file cycle and counts
-                // the files it has drained.
-                let files = s.img().files_done;
-                if s.streams_max != 0 && s.streams_done.saturating_add(files) >= s.streams_max {
-                    let m = b"[dec] streams done";
-                    dev_log(s.sys(), 3, m.as_ptr(), m.len());
-                    return StepReturn::Done;
-                }
-                r
+    // Dispatch to detected codec's step function
+    match s.format {
+        #[cfg(feature = "wav")]
+        FMT_WAV => observe_audio(s, |s| audio::wav::wav_step(s.wav())),
+        #[cfg(feature = "mp3")]
+        FMT_MP3 => observe_audio(s, |s| audio::mp3::mp3_step(s.mp3())),
+        #[cfg(feature = "aac")]
+        FMT_AAC => observe_audio(s, |s| aac_step_stated(s)),
+        #[cfg(feature = "flac")]
+        FMT_FLAC => observe_audio(s, |s| audio::flac::flac_step(s.flac())),
+        #[cfg(feature = "image")]
+        FMT_BMP | FMT_GIF | FMT_PNG | FMT_JPEG | FMT_QOI => {
+            let r = image::image_step(s.img());
+            // The image family runs its own end-of-file cycle and counts
+            // the files it has drained.
+            let files = s.img().files_done;
+            if s.streams_max != 0 && s.streams_done.saturating_add(files) >= s.streams_max {
+                let m = b"[dec] streams done";
+                dev_log(s.sys(), 3, m.as_ptr(), m.len());
+                return StepReturn::Done;
             }
-            #[cfg(feature = "h264")]
-            FMT_MKV => video::mkv_step(s.mkv()),
-            _ => StepReturn::Continue,
+            r
         }
+        #[cfg(feature = "h264")]
+        FMT_MKV => video::mkv_step(s.mkv()),
+        _ => StepReturn::Continue,
     }
 }
 

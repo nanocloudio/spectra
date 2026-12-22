@@ -332,6 +332,26 @@ pub unsafe fn wav_is_done(s: &WavState) -> bool {
     s.phase == WavPhase::Done
 }
 
+/// The fields a step moves when it does work; the root steps the decoder
+/// again while the mark changes.
+pub fn wav_wake_mark(s: &WavState) -> u32 {
+    let mut m = s.phase as u32;
+    for v in [
+        u32::from(s.rate_sent),
+        s.data_read,
+        s.bytes_consumed,
+        u32::from(s.header_len),
+        s.walk,
+        s.skip,
+        u32::from(s.pending_out),
+        u32::from(s.pending_offset),
+        u32::from(s.in_len),
+    ] {
+        m = super::super::wake_mix(m, v);
+    }
+    m
+}
+
 /// Bytes of `data` still to read (`u32::MAX` when the size is unknown).
 fn data_remaining(s: &WavState) -> u32 {
     if s.data_size == 0 {

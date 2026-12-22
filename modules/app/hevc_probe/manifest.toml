@@ -21,6 +21,11 @@ grants = ["metal_device.mmio", "metal_device.dma"]
 # the next.
 timer_class = "agnostic"
 
+# The version and DMA lines repeat once a second, steady-state recurring lines
+# a UDP monitor that attaches late still observes (standards/rig.md §5); the
+# rig scenarios pass on them.
+cadence_ms = { earliest = 1000, latest = 1125 }
+
 [[ports]]
 name = "probe_out"
 direction = "output"

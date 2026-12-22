@@ -133,20 +133,30 @@ const fn off_out_c(slot: u8) -> u64 {
 
 const BUF_BYTES: u32 = OFF_SURFACES as u32 + (SLOTS as u32) * (SURF_Y + SURF_C);
 
-/// Polls per `module_step`. The scheduler is cooperative, so a step must
-/// never spin: an early version polled up to 200k times inside one step,
-/// starved the net stack so no telemetry ever came out, and looked exactly
-/// like a dead board. A real driver has the same constraint — poll a little,
-/// return, resume next step.
+/// Reads of the completion register in one slice. The scheduler is
+/// cooperative, so a step must never spin: a step that polls without bound
+/// starves the net stack, so no telemetry comes out and the board looks dead.
+/// A slice runs in the step that launches phase 1 (a 64x64 intra frame is
+/// microseconds of work) and at each phase-1 wake after it.
 const POLLS_PER_STEP: u32 = 64;
-/// Total polls before giving up, spread across steps. MEASURED on the rig: the
-/// module is stepped ~50x/sec, not once per 1 ms tick as first assumed, so a
-/// budget must be sized in steps, not ticks. At 64 polls/step this is ~100
-/// steps ≈ 2 s — ample for a 64x64 intra frame, and short enough that a
-/// never-completing engine still reports inside the scenario window.
-const POLL_BUDGET: u32 = 6_400;
-/// Steps to dwell after launching phase 2 before reading the output surface.
-const P2_DWELL_STEPS: u32 = 20;
+/// The block's interrupt is not bound at this rung, so nothing wakes the
+/// module when phase 1 completes. While a phase-1 job is in flight, each slice
+/// that misses arms the next check after a backoff that starts here and
+/// doubles (1, 2, 4 … ms), so completion is seen within about a millisecond
+/// and a stuck engine costs about 11 wakes. Binding the block's interrupt
+/// (`event.bind_irq`) replaces the backoff once that is safe on this board.
+const P1_FIRST_WAIT_MS: u32 = 1;
+/// When phase 1 is read for the last time before the probe gives up: ample
+/// for a 64x64 intra frame, and short enough that a never-completing engine
+/// still reports inside the scenario window. The backoff is capped so its
+/// last wake lands here.
+const P1_TIMEOUT_MS: u32 = 2000;
+/// How long to dwell after launching phase 2 before reading the output
+/// surface.
+const P2_DWELL_MS: u32 = 400;
+/// Period of the result line: a steady-state recurring line the UDP monitor
+/// is sure to observe (standards/rig.md §5); the rig scenarios pass on it.
+const RESULT_EVERY_MS: u32 = 400;
 
 /// Phase-2 (reconstruction) launch, currently **disabled**.
 ///
@@ -172,13 +182,13 @@ const P2_DWELL_STEPS: u32 = 20;
 /// re-enabling this.
 const ENABLE_PHASE2: bool = true;
 
-/// Steps to wait before touching the hardware. `module_new` and the first
+/// How long to wait before touching the hardware. `module_new` and the first
 /// steps run before DHCP binds, so anything logged then is emitted into a net
 /// debug channel that is not up yet and is simply lost (standards/rig.md §5).
 /// Waiting means every stage transition is observable — without this a fault
 /// during the decode kills the board before ANY line escapes, which reads as a
 /// dead board rather than as a fault at a known stage.
-const WARMUP_STEPS: u32 = 150;
+const WARMUP_MS: u32 = 3000;
 
 /// Execution state machine [see `module_step`].
 const ST_INIT: u8 = 0;
@@ -190,7 +200,11 @@ const ST_DONE: u8 = 3;
 struct DecodeState {
     syscalls: *const SyscallTable,
     out_chan: i32,
-    steps: u32,
+    /// Clock readings (wrapping ms): the end of the warmup, the next result
+    /// line, and when the current poll stage began.
+    warm_at_ms: u32,
+    log_at_ms: u32,
+    stage_at_ms: u32,
     done: bool,
     /// The device aperture holding the HEVC block, and the block's offset in
     /// it; `regs` is negative until the aperture is open.
@@ -204,11 +218,12 @@ struct DecodeState {
     list_done: u32,
     checkpoint: u32,
     polls: u32,
+    /// The wait before the next phase-1 check; 0 until a slice has missed.
+    p1_wait_ms: u32,
     /// Phase-2 outcome: whether the completion latch fired, and one decoded
     /// luma sample per CTB row read back from the output surface.
     stage: u8,
     p2_done: bool,
-    p2_polls: u32,
     luma: [u32; SAMPLES],
     /// Index of the picture being decoded, and how many have completed. The
     /// last picture is the one sampled: for an inter clip it is the P frame,
@@ -389,12 +404,15 @@ unsafe fn run_phase1(s: &mut DecodeState) {
         &mut |off: u32, val: u32| reg_write(sys, regs, regs_off, off, val),
     );
 
-    // Launched. Completion is polled across subsequent steps [§5].
+    // Launched. Completion is read in this step, then on a backoff up to
+    // the deadline [§5].
     s.stage = ST_POLL_P1;
+    s.p1_wait_ms = 0;
+    s.stage_at_ms = dev_millis(sys) as u32;
 }
 
 /// Poll `P1_LIST_DONE` for a bounded slice of this step [§5].
-unsafe fn poll_phase1(s: &mut DecodeState) {
+unsafe fn poll_phase1(s: &mut DecodeState, now: u32) {
     let mut i = 0u32;
     while i < POLLS_PER_STEP {
         s.list_done = reg_read(s, hw::P1_LIST_DONE);
@@ -411,24 +429,27 @@ unsafe fn poll_phase1(s: &mut DecodeState) {
             }
             return;
         }
-        if s.polls >= POLL_BUDGET {
-            s.checkpoint = reg_read(s, hw::P1_CHECKPOINT);
-            s.stage = ST_DONE;
-            s.done = true;
-            return;
-        }
         i += 1;
     }
+    if now.wrapping_sub(s.stage_at_ms) >= P1_TIMEOUT_MS {
+        s.checkpoint = reg_read(s, hw::P1_CHECKPOINT);
+        s.stage = ST_DONE;
+        s.done = true;
+        return;
+    }
+    // Missed: check again after the next backoff step.
+    s.p1_wait_ms = if s.p1_wait_ms == 0 {
+        P1_FIRST_WAIT_MS
+    } else {
+        s.p1_wait_ms.saturating_mul(2).min(P1_TIMEOUT_MS)
+    };
 }
 
-/// Poll the engine-2 completion latch for a bounded slice of this step [§3].
-unsafe fn poll_phase2(s: &mut DecodeState) {
-    let sys = &*s.syscalls;
+/// Wait out the phase-2 dwell, then take the picture as decoded [§3].
+unsafe fn poll_phase2(s: &mut DecodeState, now: u32) {
     // Dwell without touching the interrupt block (see start_phase2). A 64x64
-    // intra frame is microseconds of work, so a handful of steps is ample.
-    let _ = sys;
-    s.p2_polls += 1;
-    if s.p2_polls < P2_DWELL_STEPS {
+    // intra frame is microseconds of work, so `P2_DWELL_MS` is ample.
+    if now.wrapping_sub(s.stage_at_ms) < P2_DWELL_MS {
         return;
     }
     s.frames_done += 1;
@@ -437,7 +458,6 @@ unsafe fn poll_phase2(s: &mut DecodeState) {
     // just wrote, which is why each picture decodes into its own DPB slot.
     if s.frame + 1 < FRAMES.len() {
         s.frame += 1;
-        s.p2_polls = 0;
         s.polls = 0;
         s.list_done = 0;
         s.cmd_count = 0;
@@ -501,7 +521,7 @@ fn sample_point(k: usize) -> (u32, u32) {
 }
 
 /// Program and launch the reconstruction engine on phase 1's output [§10, §3].
-/// Completion is polled across subsequent steps.
+/// The output is read once the `P2_DWELL_MS` dwell from launch has passed.
 unsafe fn start_phase2(s: &mut DecodeState) {
     let sys = &*s.syscalls;
     let base = s.dma_base;
@@ -511,8 +531,8 @@ unsafe fn start_phase2(s: &mut DecodeState) {
     // at 0x10_0084_0000, a different page from the main register block, and is
     // the only access outside the block that the version/DMA rungs proved
     // reachable — so it is bisected out while the phase-2 register path itself
-    // is under test. Completion is instead detected by dwelling a fixed number
-    // of steps, which is sound for a 64x64 intra frame.
+    // is under test. Completion is instead detected by dwelling a fixed
+    // time, which is sound for a 64x64 intra frame.
 
     let f = &FRAMES[s.frame];
 
@@ -564,8 +584,9 @@ unsafe fn start_phase2(s: &mut DecodeState) {
         reg_write(sys, regs, regs_off, off, val)
     });
 
-    // Launched; the completion latch is polled across subsequent steps [§3].
+    // Launched; the dwell runs from now [§3].
     s.stage = ST_POLL_P2;
+    s.stage_at_ms = dev_millis(sys) as u32;
 }
 
 // Both writers are BOUNDS-CHECKED and silently stop at the end of the buffer.
@@ -643,6 +664,45 @@ fn format_result(out: &mut [u8; 256], s: &DecodeState) -> usize {
     n
 }
 
+/// Whether the wrapping clock reading `at` has been reached at `now`.
+fn due(now: u32, at: u32) -> bool {
+    now.wrapping_sub(at) as i32 >= 0
+}
+
+/// Arm the earliest of what the probe waits on: the end of the warmup, the
+/// next phase-1 check or the end of the phase-2 dwell, the next picture's
+/// launch, and the next result line.
+unsafe fn arm_wake(s: &DecodeState, now: u32) {
+    let sys = &*s.syscalls;
+    if !due(now, s.warm_at_ms) {
+        dev_wake_in(sys, s.warm_at_ms.wrapping_sub(now).saturating_mul(1000));
+        return;
+    }
+    if s.stage == ST_INIT && !s.done {
+        // The next picture launches now.
+        dev_wake_self(sys);
+        return;
+    }
+    let mut wait_ms = s.log_at_ms.wrapping_sub(now);
+    if (wait_ms as i32) < 0 {
+        wait_ms = 0;
+    }
+    let in_stage = now.wrapping_sub(s.stage_at_ms);
+    if s.stage == ST_POLL_P1 {
+        let left = P1_TIMEOUT_MS.saturating_sub(in_stage);
+        wait_ms = wait_ms.min(s.p1_wait_ms.min(left));
+    }
+    if s.stage == ST_POLL_P2 {
+        wait_ms = wait_ms.min(P2_DWELL_MS.saturating_sub(in_stage));
+    }
+    let wait_us = wait_ms.saturating_mul(1000);
+    if wait_us == 0 {
+        dev_wake_self(sys);
+    } else {
+        dev_wake_in(sys, wait_us);
+    }
+}
+
 fluxor_rt::module_facts! { state: DecodeState }
 
 /// # Safety
@@ -671,7 +731,10 @@ pub unsafe extern "C" fn module_new(
         let s = &mut *(state as *mut DecodeState);
         s.syscalls = syscalls as *const SyscallTable;
         s.out_chan = out_chan;
-        s.steps = 0;
+        let now = dev_millis(&*s.syscalls) as u32;
+        s.warm_at_ms = now.wrapping_add(WARMUP_MS);
+        s.log_at_ms = s.warm_at_ms;
+        s.stage_at_ms = now;
         s.done = false;
         s.regs = -1;
         s.regs_off = 0;
@@ -681,9 +744,9 @@ pub unsafe extern "C" fn module_new(
         s.list_done = 0;
         s.checkpoint = 0;
         s.polls = 0;
+        s.p1_wait_ms = 0;
         s.stage = ST_INIT;
         s.p2_done = false;
-        s.p2_polls = 0;
         s.luma = [0; SAMPLES];
         s.frame = 0;
         s.frames_done = 0;
@@ -701,32 +764,34 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         let s = &mut *(state as *mut DecodeState);
         if s.syscalls.is_null() {
-            return StepReturn::Continue;
+            return StepReturn::error(-1);
         }
-        s.steps = s.steps.wrapping_add(1);
+        let sys = &*s.syscalls;
+        let now = dev_millis(sys) as u32;
         // Let the net stack come up first, so stage transitions are visible.
-        if s.steps < WARMUP_STEPS {
-            if s.steps.is_multiple_of(100) {
-                let sys = &*s.syscalls;
-                dev_log(sys, 3, b"[hevc] warmup".as_ptr(), 13);
+        if due(now, s.warm_at_ms) {
+            // One bounded slice of work per step — never spin the scheduler.
+            match s.stage {
+                ST_INIT => {
+                    run_phase1(s);
+                    if s.stage == ST_POLL_P1 {
+                        poll_phase1(s, now);
+                    }
+                }
+                ST_POLL_P1 => poll_phase1(s, now),
+                ST_POLL_P2 => poll_phase2(s, now),
+                _ => {}
             }
-            return StepReturn::Continue;
+            // Log the outcome as a recurring steady-state line the UDP
+            // monitor is guaranteed to observe (standards/rig.md §5).
+            if due(now, s.log_at_ms) {
+                s.log_at_ms = now.wrapping_add(RESULT_EVERY_MS);
+                let mut line = [0u8; 256];
+                let len = format_result(&mut line, s);
+                dev_log(sys, 3, line.as_ptr(), len);
+            }
         }
-        // One bounded slice of work per step — never spin the scheduler.
-        match s.stage {
-            ST_INIT => run_phase1(s),
-            ST_POLL_P1 => poll_phase1(s),
-            ST_POLL_P2 => poll_phase2(s),
-            _ => {}
-        }
-        // Log the outcome as a recurring steady-state line the UDP monitor is
-        // guaranteed to observe (standards/rig.md §5).
-        if s.steps.is_multiple_of(20) {
-            let sys = &*s.syscalls;
-            let mut line = [0u8; 256];
-            let len = format_result(&mut line, s);
-            dev_log(sys, 3, line.as_ptr(), len);
-        }
+        arm_wake(s, now);
         StepReturn::Continue
     }
 }

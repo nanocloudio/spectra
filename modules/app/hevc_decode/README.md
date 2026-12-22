@@ -95,5 +95,5 @@ never decoded.
 The precompute **refuses** these rather than guessing, each its own rung:
 temporal MVP (collocated-MV buffers, §10, unmodelled) and multi-slice pictures.
 B slices and multi-reference lists are unproven on silicon. Completion is a
-fixed `P2_DWELL_STEPS` poll rather than an interrupt, and phases are not
+fixed `P2_DWELL_MS` dwell rather than an interrupt, and phases are not
 pipelined (§11).
